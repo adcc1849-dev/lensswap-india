@@ -446,7 +446,7 @@ function buildListView(): HTMLElement {
         'div',
         { class: 'match-banner', role: 'status', 'data-testid': 'match-found-banner' },
         el('div', {}, el('strong', {}, 'MATCH FOUND: '), lastMatchBanner),
-        el('button', { type: 'button', class: 'btn btn-sm', onclick: '' }, 'Dismiss'),
+        el('button', { type: 'button', class: 'btn btn-sm' }, 'Dismiss'),
       )
     : null;
   if (banner) {
