@@ -1,39 +1,103 @@
-import { AppState, createDefaultState } from './state';
-import { validateSafeImageDataUrl } from './validation';
+import { AppState, createDefaultState, defaultChecklist } from './state';
+import { sanitizeText, validateSafeImageDataUrl } from './validation';
 
-const STORAGE_KEY = 'lensswap_india_state_v1';
+const STORAGE_KEY_V2 = 'lensswap_india_state_v2';
+const STORAGE_KEY_V1 = 'lensswap_india_state_v1';
 
 export function validateImportedState(raw: unknown): AppState | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
-  if (obj.version !== 1 || !Array.isArray(obj.listings) || !Array.isArray(obj.deals)) return null;
+  if ((obj.version !== 1 && obj.version !== 2) || !Array.isArray(obj.listings) || !Array.isArray(obj.deals)) {
+    return null;
+  }
+
   const theme = obj.theme === 'light' ? 'light' : 'dark';
-  const listings = obj.listings.filter((l) => {
-    if (!l || typeof l !== 'object') return false;
-    const item = l as Record<string, unknown>;
-    return (
-      typeof item.id === 'string' &&
-      typeof item.title === 'string' &&
-      typeof item.askingPriceInr === 'number' &&
-      validateSafeImageDataUrl(typeof item.photoDataUrl === 'string' ? item.photoDataUrl : null)
-    );
-  }) as AppState['listings'];
+  const activeHandle = sanitizeText(String(obj.activeHandle ?? 'ananya_ind'), 32).replace(/^@/, '') || 'ananya_ind';
+  const wishlistIds = Array.isArray(obj.wishlistIds)
+    ? obj.wishlistIds.map((x) => sanitizeText(String(x), 32)).filter(Boolean).slice(0, 100)
+    : [];
+
+  const listings = obj.listings
+    .slice(0, 100)
+    .filter((l) => {
+      if (!l || typeof l !== 'object') return false;
+      const item = l as Record<string, unknown>;
+      return (
+        typeof item.id === 'string' &&
+        typeof item.title === 'string' &&
+        typeof item.askingPriceInr === 'number' &&
+        validateSafeImageDataUrl(typeof item.photoDataUrl === 'string' ? item.photoDataUrl : null)
+      );
+    })
+    .map((l) => {
+      const item = l as Record<string, unknown>;
+      return {
+        ...item,
+        notes: sanitizeText(String(item.notes ?? ''), 240),
+        sold: Boolean(item.sold),
+      };
+    }) as AppState['listings'];
+
+  const deals = obj.deals
+    .slice(0, 100)
+    .filter((d) => d && typeof d === 'object' && typeof (d as Record<string, unknown>).id === 'string')
+    .map((d) => {
+      const item = d as Record<string, unknown>;
+      const salePrice = Number(item.salePriceInr) || 0;
+      const shipMethod = item.shippingMethod === 'insured_courier' ? 'insured_courier' : 'optometrist_pickup';
+      const shipCost = shipMethod === 'insured_courier' ? 99 : 0;
+      const rawChecklist = (item.checklist ?? {}) as Record<string, unknown>;
+      const rawMsgs = Array.isArray(item.messages) ? item.messages : [];
+      return {
+        ...item,
+        shippingMethod: shipMethod,
+        shippingCostInr: shipCost,
+        totalBuyerPaysInr: Number(item.totalBuyerPaysInr) || salePrice + shipCost,
+        checklist: {
+          ...defaultChecklist(),
+          powerChecked: Boolean(rawChecklist.powerChecked),
+          pdAligned: Boolean(rawChecklist.pdAligned),
+          frameInspected: Boolean(rawChecklist.frameInspected),
+          sanitized: Boolean(rawChecklist.sanitized),
+        },
+        messages: rawMsgs
+          .slice(-80)
+          .filter((m) => m && typeof m === 'object')
+          .map((m) => {
+            const msg = m as Record<string, unknown>;
+            return {
+              id: sanitizeText(String(msg.id ?? 'MSG'), 32),
+              senderAlias: sanitizeText(String(msg.senderAlias ?? 'user'), 32),
+              text: sanitizeText(String(msg.text ?? ''), 300),
+              createdAt: sanitizeText(String(msg.createdAt ?? new Date().toISOString()), 40),
+            };
+          }),
+      };
+    }) as AppState['deals'];
 
   return {
-    version: 1,
+    version: 2,
     theme,
+    activeHandle,
+    wishlistIds,
     listings,
-    alerts: Array.isArray(obj.alerts) ? (obj.alerts as AppState['alerts']) : [],
-    deals: obj.deals as AppState['deals'],
+    alerts: Array.isArray(obj.alerts) ? (obj.alerts.slice(0, 50) as AppState['alerts']) : [],
+    deals,
   };
 }
 
 export function loadState(): AppState {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createDefaultState();
-    const parsed = JSON.parse(raw) as unknown;
-    return validateImportedState(parsed) ?? createDefaultState();
+    const rawV2 = window.localStorage.getItem(STORAGE_KEY_V2);
+    if (rawV2) {
+      return validateImportedState(JSON.parse(rawV2) as unknown) ?? createDefaultState();
+    }
+    // Seamless upgrade migration from v1 storage
+    const rawV1 = window.localStorage.getItem(STORAGE_KEY_V1);
+    if (rawV1) {
+      return validateImportedState(JSON.parse(rawV1) as unknown) ?? createDefaultState();
+    }
+    return createDefaultState();
   } catch {
     return createDefaultState();
   }
@@ -41,10 +105,22 @@ export function loadState(): AppState {
 
 export function saveState(state: AppState): void {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    window.localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(state));
   } catch {
     // Handle storage quota limits gracefully
   }
+}
+
+export function resetStorage(): AppState {
+  try {
+    window.localStorage.removeItem(STORAGE_KEY_V2);
+    window.localStorage.removeItem(STORAGE_KEY_V1);
+  } catch {
+    // Ignore storage removal errors
+  }
+  const fresh = createDefaultState();
+  saveState(fresh);
+  return fresh;
 }
 
 export function serializeState(state: AppState): string {
