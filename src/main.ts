@@ -1,12 +1,17 @@
 import './styles.css';
 import {
+  CANCEL_REASONS,
+  DISPUTE_REASONS,
   GlassesListing,
+  MatchTolerance,
   OPTOMETRIST_PARTNERS,
   PLATFORM_COMMISSION_RATE,
   RX_GLOSSARY,
   SHIPPING_OPTIONS,
   ShippingMethod,
+  TOLERANCE_PRESETS,
 } from './core/data';
+import { compressImageFile } from './core/image';
 import {
   AppState,
   DEAL_FLOW,
@@ -22,6 +27,7 @@ import {
   dealsToCsv,
   deleteListing,
   findMatches,
+  flagDealDispute,
   formatDealReceiptText,
   formatDiopter,
   formatInr,
@@ -32,7 +38,14 @@ import {
   toggleWishlist,
   updateListing,
 } from './core/state';
-import { loadState, resetStorage, saveState, serializeState, validateImportedState } from './core/storage';
+import {
+  clearLocalData,
+  loadState,
+  resetStorage,
+  saveState,
+  serializeState,
+  validateImportedState,
+} from './core/storage';
 import type { User } from 'firebase/auth';
 import type { Unsubscribe } from 'firebase/firestore';
 import {
@@ -50,7 +63,9 @@ import {
   createDealCloud,
   deleteAlertCloud,
   deleteListingCloud,
+  deleteMyCloudData,
   ensureUserProfile,
+  makeCloudDealId,
   normalizeHandle,
   saveAlertCloud,
   saveListingCloud,
@@ -68,6 +83,7 @@ import {
 } from './firebase';
 
 type ViewTab = 'match' | 'list' | 'deals' | 'alerts' | 'optometrists';
+type DealFilter = 'all' | 'buying' | 'selling' | 'active' | 'closed';
 
 let state: AppState = loadState();
 let localBaselineListings: GlassesListing[] = state.listings.filter((l) => !l.isCloud);
@@ -85,6 +101,8 @@ let activeTab: ViewTab = 'match';
 let queryRight: EyePower = { sph: -1.25, cyl: -0.5, axis: 180 };
 let queryLeft: EyePower = { sph: -1.25, cyl: -0.25, axis: 170 };
 let queryPd: number | null = 63;
+let queryAdd: number | null = null;
+let queryTolerance: MatchTolerance = 'standard';
 let querySize: FrameSize | 'Any' = 'Any';
 let queryMaxBudget = 4000;
 let filterSearch = '';
@@ -93,12 +111,14 @@ let filterCondition = 'All';
 let filterStyle = 'All';
 let filterTier = 'All';
 let filterFrameOnly = false;
+let filterHideSamples = false;
 let filterWishlisted = false;
 let filterSort: 'best' | 'price_asc' | 'savings_desc' | 'newest' = 'best';
 
 // Listing create/edit form state
 let editingListingId: string | null = null;
 let lstTitle = '';
+let lstBrand = '';
 let lstSeller = state.activeHandle;
 let lstCity = '';
 let lstNotes = '';
@@ -120,7 +140,16 @@ let alertLabel = '';
 let alertMaxBudget = 1500;
 let alertSize: FrameSize | 'Any' = 'Medium';
 
-// Optometrist directory filter
+// Deals filter & reason modals
+let dealFilter: DealFilter = 'all';
+let cancelDealModalId: string | null = null;
+let cancelReasonChoice: string = CANCEL_REASONS[0];
+let cancelCustomNote = '';
+let disputeDealModalId: string | null = null;
+let disputeReasonChoice: string = DISPUTE_REASONS[0];
+let disputeCustomNote = '';
+
+// Optometrist guide filter
 let optCity = 'All';
 
 // Modal states
@@ -129,6 +158,9 @@ let detailShipping: ShippingMethod = 'optometrist_pickup';
 let activeDealId: string | null = null;
 let showRxGuide = false;
 let showResetConfirm = false;
+let showPrivacyModal = false;
+let deleteConfirmChecked = false;
+let isDeletingData = false;
 let dealChatDraft = '';
 
 let toastMsg = '';
@@ -344,6 +376,7 @@ function downloadFile(content: string, filename: string, mime: string): void {
 function resetListingForm(): void {
   editingListingId = null;
   lstTitle = '';
+  lstBrand = '';
   lstSeller = state.activeHandle;
   lstCity = '';
   lstNotes = '';
@@ -363,6 +396,7 @@ function resetListingForm(): void {
 function startEditingListing(listing: GlassesListing): void {
   editingListingId = listing.id;
   lstTitle = listing.title;
+  lstBrand = listing.brand ?? '';
   lstSeller = listing.sellerAlias;
   lstCity = listing.city;
   lstNotes = listing.notes;
@@ -626,6 +660,8 @@ function buildMatchCard(m: MatchResult): HTMLElement {
     render();
   });
 
+  const metaLine = [l.brand ? l.brand : null, `@${l.sellerAlias}`, l.city, l.frameStyle].filter(Boolean).join(' · ');
+
   return el(
     'article',
     { class: 'listing-card', 'data-testid': 'match-card' },
@@ -633,18 +669,19 @@ function buildMatchCard(m: MatchResult): HTMLElement {
     el(
       'div',
       { class: 'listing-top' },
-      el('div', {}, el('strong', {}, l.title), el('div', { style: 'font-size:0.76rem;color:var(--text-muted);' }, `@${l.sellerAlias} · ${l.city} · ${l.frameStyle}`)),
+      el('div', {}, el('strong', {}, l.title), el('div', { style: 'font-size:0.76rem;color:var(--text-muted);' }, metaLine)),
       el('span', { class: tierBadgeCls }, `${m.tier} · ${m.score}%`),
     ),
     el(
       'div',
       { class: 'nav-actions' },
-      l.isCloud ? el('span', { class: 'badge badge-success' }, 'Cloud') : el('span', { class: 'badge' }, 'Sample'),
+      l.isCloud ? el('span', { class: 'badge badge-success' }, 'Cloud') : el('span', { class: 'badge' }, 'Demo Sample'),
+      l.sold ? el('span', { class: 'badge badge-danger' }, 'SOLD') : el('span', { class: 'badge badge-info' }, 'Available'),
       el('span', { class: 'badge badge-accent' }, l.condition),
       el('span', { class: 'badge' }, `Frame: ${l.frameSize}`),
       l.pdMm !== null ? el('span', { class: 'badge' }, `PD ${l.pdMm}mm`) : null,
+      l.addPower !== null ? el('span', { class: 'badge' }, `ADD ${formatDiopter(l.addPower)}`) : null,
       m.savingsPct > 0 ? el('span', { class: 'badge badge-success' }, `Save ${m.savingsPct}%`) : null,
-      l.sold ? el('span', { class: 'badge badge-danger' }, 'SOLD') : null,
     ),
     el(
       'div',
@@ -664,8 +701,13 @@ function buildMatchCard(m: MatchResult): HTMLElement {
     ),
     el(
       'div',
+      { class: 'explain-box' },
+      el('span', {}, m.explanation[0] ?? ''),
+    ),
+    el(
+      'div',
       { style: 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;font-size:0.75rem;color:var(--text-muted);' },
-      el('span', {}, `Retail ${formatInr(l.retailPriceInr)} · Cut ${formatInr(cut.commissionInr)}`),
+      el('span', {}, `Retail ${formatInr(l.retailPriceInr)} · 10% fee ${formatInr(cut.commissionInr)} · Net ${formatInr(cut.sellerPayoutInr)}`),
       el('div', { class: 'nav-actions' }, wishBtn, detailBtn),
     ),
   );
@@ -754,12 +796,53 @@ function buildMatchView(): HTMLElement {
     render();
   });
 
+  const hideSamplesToggle = el(
+    'button',
+    {
+      type: 'button',
+      class: `btn btn-sm${filterHideSamples ? ' btn-active' : ''}`,
+      'aria-pressed': String(filterHideSamples),
+      'data-testid': 'hide-samples-toggle',
+    },
+    filterHideSamples ? 'Cloud Only ✓' : 'Hide Demo',
+  );
+  hideSamplesToggle.addEventListener('click', () => {
+    filterHideSamples = !filterHideSamples;
+    render();
+  });
+
+  const qAddInp = el('input', {
+    id: 'query-add-input',
+    type: 'number',
+    class: 'input',
+    min: '0',
+    max: '4',
+    step: '0.25',
+    value: queryAdd !== null ? String(queryAdd) : '',
+    placeholder: 'Optional (e.g. 1.00)',
+  });
+  qAddInp.addEventListener('change', () => {
+    queryAdd = qAddInp.value ? Number(qAddInp.value) : null;
+    render();
+  });
+
+  const tolSel = el('select', { id: 'query-tolerance-sel', class: 'select', 'aria-label': 'Match tolerance preset', 'data-testid': 'query-tolerance-sel' });
+  for (const key of ['strict', 'standard', 'flexible'] as MatchTolerance[]) {
+    const opt = el('option', { value: key }, `${TOLERANCE_PRESETS[key].label} Tolerance`);
+    if (key === queryTolerance) opt.selected = true;
+    tolSel.append(opt);
+  }
+  tolSel.addEventListener('change', () => {
+    queryTolerance = tolSel.value as MatchTolerance;
+    render();
+  });
+
   const searchInp = el('input', {
     id: 'dir-search-inp',
     type: 'search',
     class: 'input',
     value: filterSearch,
-    placeholder: 'Search title, city, style...',
+    placeholder: 'Search brand, title, city...',
     'aria-label': 'Search listings',
     'data-testid': 'dir-search-inp',
   });
@@ -809,6 +892,8 @@ function buildMatchView(): HTMLElement {
     rightEye: queryRight,
     leftEye: queryLeft,
     pdMm: queryPd,
+    addPower: queryAdd,
+    tolerance: queryTolerance,
     preferredSize: querySize,
     maxBudgetInr: queryMaxBudget,
     search: filterSearch,
@@ -817,6 +902,7 @@ function buildMatchView(): HTMLElement {
     frameStyle: filterStyle,
     tierFilter: filterTier,
     frameOnlyMode: filterFrameOnly,
+    hideSamples: filterHideSamples,
     onlyWishlisted: filterWishlisted,
     wishlistIds: state.wishlistIds,
     sortBy: filterSort,
@@ -824,7 +910,15 @@ function buildMatchView(): HTMLElement {
 
   const grid = el('div', { class: 'listing-grid', 'data-testid': 'match-results' });
   if (matches.length === 0) {
-    grid.append(el('div', { class: 'empty-state' }, 'No pairs match your filters. Try clearing filters or saving a buyer alert.'));
+    grid.append(
+      el(
+        'div',
+        { class: 'empty-state' },
+        filterHideSamples
+          ? 'No Cloud listings published yet. Turn off "Cloud Only" to preview demo items or publish a pair in List Glasses.'
+          : 'No pairs match your filters. Try relaxing tolerance, clearing filters, or saving a buyer alert.',
+      ),
+    );
   } else {
     for (const m of matches) grid.append(buildMatchCard(m));
   }
@@ -851,9 +945,12 @@ function buildMatchView(): HTMLElement {
           'div',
           { class: 'form-grid' },
           el('div', { class: 'field' }, el('label', { for: 'query-pd-input' }, 'PD (mm, optional)'), pdInp),
+          el('div', { class: 'field' }, el('label', { for: 'query-add-input' }, 'ADD (optional)'), qAddInp),
           el('div', { class: 'field' }, el('label', { for: 'query-size-select' }, 'Frame size'), sizeSel),
-          el('div', { class: 'field full' }, el('label', { for: 'query-budget-input' }, 'Max budget (₹)'), budgetInp),
+          el('div', { class: 'field' }, el('label', { for: 'query-budget-input' }, 'Max budget (₹)'), budgetInp),
+          el('div', { class: 'field full' }, el('label', { for: 'query-tolerance-sel' }, 'Match tolerance rule'), tolSel),
         ),
+        el('p', { class: 'warning-note', style: 'margin:0 0 12px;' }, `${TOLERANCE_PRESETS[queryTolerance].detail} Match scores are informational only — not medical approval.`),
         runMatchBtn,
       ),
       el(
@@ -862,8 +959,8 @@ function buildMatchView(): HTMLElement {
         el(
           'div',
           { class: 'listing-top', style: 'margin-bottom:10px;align-items:flex-start;flex-wrap:wrap;' },
-          el('div', { style: 'flex:1 1 200px;min-width:0;' }, el('h2', {}, `Matching Pairs (${matches.length})`), el('p', { class: 'card-subtitle', style: 'margin:0;' }, 'Inspect any pair to view per-eye deltas, shipping options, and request a deal.')),
-          el('div', { class: 'nav-actions' }, frameToggle, wishToggle),
+          el('div', { style: 'flex:1 1 200px;min-width:0;' }, el('h2', {}, `Matching Pairs (${matches.length})`), el('p', { class: 'card-subtitle', style: 'margin:0;' }, 'Inspect any pair for R/L optical deltas, 10% commission breakdown, and exchange options.')),
+          el('div', { class: 'nav-actions' }, frameToggle, wishToggle, hideSamplesToggle),
         ),
         el(
           'div',
@@ -916,23 +1013,22 @@ function buildListView(): HTMLElement {
   } else {
     uploadZone.append(glassesIconSvg(26, 'var(--accent)'));
     uploadZone.append(el('strong', {}, '+ UPLOAD A PIC'));
-    uploadZone.append(el('span', { style: 'font-size:0.76rem;color:var(--text-muted);' }, 'PNG/JPG/WebP ≤ 1.5 MB (stays local in your browser)'));
+    uploadZone.append(el('span', { style: 'font-size:0.76rem;color:var(--text-muted);' }, 'PNG/JPG/WebP up to 10 MB — auto-compressed & EXIF stripped'));
   }
   fileInput.addEventListener('change', () => {
     const file = fileInput.files?.[0];
     if (!file) return;
-    if (file.size > 1_500_000 || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      formError = 'Please choose a PNG, JPEG, or WebP image under 1.5 MB.';
-      render();
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      lstPhotoDataUrl = typeof reader.result === 'string' ? reader.result : null;
-      formError = '';
-      render();
-    };
-    reader.readAsDataURL(file);
+    void compressImageFile(file)
+      .then((res) => {
+        lstPhotoDataUrl = res.dataUrl;
+        formError = '';
+        showToast(`Photo ready (${res.originalKb} KB → ${res.compressedKb} KB, EXIF stripped).`);
+        render();
+      })
+      .catch((err) => {
+        formError = err instanceof Error ? err.message : 'Could not process image.';
+        render();
+      });
   });
 
   const removePhotoBtn = lstPhotoDataUrl
@@ -1005,6 +1101,9 @@ function buildListView(): HTMLElement {
       mkText('lst-title', 'Listing title', lstTitle, 'e.g., Slim Matte Acetate Frame', (v) => {
         lstTitle = v;
       }),
+      mkText('lst-brand', 'Brand (optional)', lstBrand, 'e.g., Lenskart, Ray-Ban, Titan', (v) => {
+        lstBrand = v;
+      }),
       mkText('lst-seller', 'Seller alias', lstSeller, 'e.g., priya_blr', (v) => {
         lstSeller = v;
       }),
@@ -1033,9 +1132,10 @@ function buildListView(): HTMLElement {
     el(
       'div',
       { class: 'payout-box' },
-      el('div', { class: 'payout-row' }, el('span', {}, 'Buyer pays'), el('strong', {}, formatInr(lstAsking))),
-      el('div', { class: 'payout-row' }, el('span', {}, `Platform cut (${Math.round(PLATFORM_COMMISSION_RATE * 100)}%)`), el('strong', {}, `- ${formatInr(cut.commissionInr)}`)),
-      el('div', { class: 'payout-row', style: 'color:var(--success);font-weight:800;' }, el('span', {}, 'Your net payout'), el('span', {}, formatInr(cut.sellerPayoutInr))),
+      el('div', { class: 'payout-row' }, el('span', {}, 'Gross item price'), el('strong', {}, formatInr(lstAsking))),
+      el('div', { class: 'payout-row' }, el('span', {}, `Platform fee (${Math.round(PLATFORM_COMMISSION_RATE * 100)}%)`), el('strong', {}, `- ${formatInr(cut.commissionInr)}`)),
+      el('div', { class: 'payout-row', style: 'color:var(--success);font-weight:800;' }, el('span', {}, 'Seller net payout'), el('span', {}, formatInr(cut.sellerPayoutInr))),
+      el('div', { style: 'font-size:0.73rem;color:var(--text-muted);margin-top:4px;' }, 'Fee estimate only — online payments & escrow are not active yet.'),
     ),
     el('button', { type: 'submit', class: 'btn btn-primary', style: 'width:100%;', 'data-testid': 'submit-listing-btn' }, editingListingId ? 'Save Listing Changes' : 'Publish Listing & Check Buyer Alerts'),
   );
@@ -1044,6 +1144,7 @@ function buildListView(): HTMLElement {
     e.preventDefault();
     const payload = {
       title: lstTitle,
+      brand: lstBrand,
       sellerAlias: lstSeller,
       city: lstCity,
       rightEye: lstRight,
@@ -1182,11 +1283,60 @@ function buildDealsView(): HTMLElement {
     }
   });
 
+  const filterDeals = (d: (typeof state.deals)[number]): boolean => {
+    const isBuyerRole = !d.isCloud || (cloudUser !== null && d.buyerId === cloudUser.uid);
+    const isSellerRole = !d.isCloud || (cloudUser !== null && d.sellerId === cloudUser.uid);
+    if (dealFilter === 'buying') return isBuyerRole;
+    if (dealFilter === 'selling') return isSellerRole;
+    if (dealFilter === 'active') {
+      return d.status === 'requested' || d.status === 'optometrist_check' || d.status === 'confirmed' || d.status === 'shipped_ready';
+    }
+    if (dealFilter === 'closed') {
+      return d.status === 'completed' || d.status === 'cancelled' || d.status === 'disputed';
+    }
+    return true;
+  };
+
+  const pillDefs: Array<[DealFilter, string]> = [
+    ['all', `All (${state.deals.length})`],
+    ['buying', 'Buying'],
+    ['selling', 'Selling'],
+    ['active', 'Active'],
+    ['closed', 'Closed / Disputed'],
+  ];
+  const filterRow = el('div', { class: 'pill-row', role: 'group', 'aria-label': 'Filter exchanges' });
+  for (const [key, lbl] of pillDefs) {
+    const p = el(
+      'button',
+      {
+        type: 'button',
+        class: 'pill-btn',
+        'aria-pressed': String(dealFilter === key),
+        'data-testid': `deal-filter-${key}`,
+      },
+      lbl,
+    );
+    p.addEventListener('click', () => {
+      dealFilter = key;
+      render();
+    });
+    filterRow.append(p);
+  }
+
+  const visibleDeals = state.deals.filter(filterDeals);
   const list = el('ul', { class: 'list', 'data-testid': 'deals-list' });
-  if (state.deals.length === 0) {
-    list.append(el('li', { class: 'empty-state' }, 'No deals started yet. Inspect any pair in Find Match to start one.'));
+  if (visibleDeals.length === 0) {
+    list.append(
+      el(
+        'li',
+        { class: 'empty-state' },
+        state.deals.length === 0
+          ? 'No exchanges started yet. Inspect any pair in Find Match to start one.'
+          : 'No exchanges match this filter.',
+      ),
+    );
   } else {
-    for (const d of state.deals) {
+    for (const d of visibleDeals) {
       const checkDone = Object.values(d.checklist).filter(Boolean).length;
       const openBtn = el('button', { type: 'button', class: 'btn btn-primary btn-sm', 'data-testid': `open-deal-${d.id}` }, `Workspace (${checkDone}/4 · ${d.messages.length} msg)`);
       openBtn.addEventListener('click', () => {
@@ -1197,7 +1347,7 @@ function buildDealsView(): HTMLElement {
       });
 
       const actions = el('div', { class: 'nav-actions' }, openBtn);
-      if (d.status !== 'completed' && d.status !== 'cancelled') {
+      if (d.status !== 'completed' && d.status !== 'cancelled' && d.status !== 'disputed') {
         const isCloud = Boolean(d.isCloud);
         const isSeller = !isCloud || (Boolean(cloudUser) && d.sellerId === cloudUser?.uid);
         const isBuyer = !isCloud || (Boolean(cloudUser) && d.buyerId === cloudUser?.uid);
@@ -1209,12 +1359,18 @@ function buildDealsView(): HTMLElement {
           !isCloud ||
           ((d.status === 'requested' || d.status === 'optometrist_check' || d.status === 'confirmed') && (isBuyer || isSeller)) ||
           (d.status === 'shipped_ready' && isSeller);
+        const canDispute =
+          (d.status === 'optometrist_check' || d.status === 'confirmed' || d.status === 'shipped_ready') &&
+          (isBuyer || isSeller);
 
         if (canAdvance) {
           const advLabel = isCloud && d.status === 'shipped_ready' ? 'Confirm Receipt' : 'Advance Step';
           const adv = el('button', { type: 'button', class: 'btn btn-success btn-sm', 'data-testid': `advance-${d.id}` }, advLabel);
           adv.addEventListener('click', () => {
-            const nextState = advanceDealStatus(state, d.id);
+            if (d.status === 'optometrist_check' && checkDone < 4) {
+              showToast('Reminder: finish all 4 optometrist verification checks before handover.');
+            }
+            const nextState = advanceDealStatus(state, d.id, state.activeHandle);
             const nextDeal = nextState.deals.find((x) => x.id === d.id);
             if (cloudUser && d.isCloud && nextDeal) {
               void updateDealCloud(d.id, { status: nextDeal.status }).catch((err) => {
@@ -1229,19 +1385,23 @@ function buildDealsView(): HTMLElement {
           });
           actions.append(adv);
         }
+        if (canDispute) {
+          const dispute = el('button', { type: 'button', class: 'btn btn-sm', 'data-testid': `dispute-${d.id}` }, 'Flag Issue');
+          dispute.addEventListener('click', () => {
+            disputeDealModalId = d.id;
+            disputeReasonChoice = DISPUTE_REASONS[0];
+            disputeCustomNote = '';
+            render();
+          });
+          actions.append(dispute);
+        }
         if (canCancel) {
-          const cancel = el('button', { type: 'button', class: 'btn btn-danger btn-sm' }, 'Cancel');
+          const cancel = el('button', { type: 'button', class: 'btn btn-danger btn-sm', 'data-testid': `cancel-${d.id}` }, 'Cancel');
           cancel.addEventListener('click', () => {
-            if (cloudUser && d.isCloud) {
-              void updateDealCloud(d.id, { status: 'cancelled' }).catch((err) => {
-                cloudSyncError = err instanceof Error ? err.message : String(err);
-                render();
-              });
-            } else {
-              state = cancelDeal(state, d.id);
-              persist();
-              render();
-            }
+            cancelDealModalId = d.id;
+            cancelReasonChoice = CANCEL_REASONS[0];
+            cancelCustomNote = '';
+            render();
           });
           actions.append(cancel);
         }
@@ -1249,11 +1409,17 @@ function buildDealsView(): HTMLElement {
 
       const idx = DEAL_FLOW.indexOf(d.status);
       const track = el('div', { class: 'nav-actions' });
-      if (d.status !== 'cancelled') {
+      if (d.status !== 'cancelled' && d.status !== 'disputed') {
         DEAL_FLOW.forEach((step, i) => {
           track.append(el('span', { class: i < idx ? 'badge badge-success' : i === idx ? 'badge badge-accent' : 'badge' }, DEAL_LABELS[step]));
         });
       }
+
+      const reasonNote = d.disputeReason
+        ? el('div', { class: 'dispute-note' }, `Dispute flagged (manual review — no live escrow/refund): ${d.disputeReason}`)
+        : d.cancelReason
+          ? el('div', { class: 'warning-note' }, `Cancellation reason: ${d.cancelReason}`)
+          : null;
 
       list.append(
         el(
@@ -1263,16 +1429,18 @@ function buildDealsView(): HTMLElement {
             'div',
             { class: 'listing-top' },
             el('div', {}, el('strong', {}, `${d.id} · ${d.listingTitle}`), el('div', { style: 'font-size:0.78rem;color:var(--text-muted);' }, `Buyer @${d.buyerAlias} ↔ Seller @${d.sellerAlias} · ${d.city}`)),
-            el('div', { class: 'nav-actions' }, d.isCloud ? el('span', { class: 'badge badge-success' }, 'Cloud') : el('span', { class: 'badge' }, 'Sample'), el('span', { class: d.status === 'completed' ? 'badge badge-success' : d.status === 'cancelled' ? 'badge badge-danger' : 'badge badge-accent' }, DEAL_LABELS[d.status])),
+            el('div', { class: 'nav-actions' }, d.isCloud ? el('span', { class: 'badge badge-success' }, 'Cloud') : el('span', { class: 'badge' }, 'Demo'), el('span', { class: d.status === 'completed' ? 'badge badge-success' : d.status === 'cancelled' || d.status === 'disputed' ? 'badge badge-danger' : 'badge badge-accent' }, DEAL_LABELS[d.status])),
           ),
           el(
             'div',
             { class: 'nav-actions' },
             el('span', { class: 'badge badge-info' }, d.matchTier),
-            el('span', { class: 'badge' }, `Total ${formatInr(d.totalBuyerPaysInr)}`),
-            el('span', { class: 'badge badge-accent' }, `Platform Cut ${formatInr(d.platformCutInr)}`),
-            el('span', { class: 'badge badge-success' }, `Seller Payout ${formatInr(d.sellerPayoutInr)}`),
+            el('span', { class: 'badge' }, `Gross ${formatInr(d.salePriceInr)}`),
+            el('span', { class: 'badge badge-accent' }, `10% Fee ${formatInr(d.platformCutInr)}`),
+            el('span', { class: 'badge badge-success' }, `Seller Net ${formatInr(d.sellerPayoutInr)}`),
+            el('span', { class: 'badge' }, `Ship ${formatInr(d.shippingCostInr)}`),
           ),
+          reasonNote,
           track,
           actions,
         ),
@@ -1285,10 +1453,11 @@ function buildDealsView(): HTMLElement {
     { class: 'card' },
     el(
       'div',
-      { class: 'listing-top', style: 'margin-bottom:14px;' },
-      el('div', {}, el('h2', {}, 'Deals & ₹ Platform Cut'), el('p', { class: 'card-subtitle', style: 'margin-bottom:0;' }, 'Coordinate optometrist checks, chat safely, print receipts, and export CSV/JSON.')),
+      { class: 'listing-top', style: 'margin-bottom:10px;flex-wrap:wrap;' },
+      el('div', {}, el('h2', {}, 'Exchanges & 10% Commission'), el('p', { class: 'card-subtitle', style: 'margin-bottom:0;' }, 'No live payments or escrow yet — fee & payout figures are transparent estimates settled directly after optometrist verification.')),
       el('div', { class: 'nav-actions' }, jsonBtn, csvBtn, importLbl, importInp, resetBtn),
     ),
+    filterRow,
     list,
   );
 }
@@ -1474,15 +1643,16 @@ function buildOptometristsView(): HTMLElement {
     el(
       'div',
       { class: 'listing-top' },
-      el('div', {}, el('h2', {}, 'Partner Optometrists (Sample Directory)'), el('p', { class: 'card-subtitle' }, 'Have any pre-owned prescription pair verified locally before daily wear.')),
+      el('div', {}, el('h2', {}, 'Optometrist Verification Guide'), el('p', { class: 'card-subtitle' }, 'No affiliated partner clinics are onboarded yet — use this checklist at any licensed local optometrist before wearing pre-owned prescription lenses.')),
       el('div', { class: 'nav-actions' }, citySel, copyChecklistBtn),
     ),
+    el('div', { class: 'warning-note', style: 'margin-top:8px;' }, 'Fee ranges below are illustrative estimates only (₹100–₹200 typical lensometer check). Always confirm directly with your local optical store.'),
     grid,
   );
 }
 
 function buildListingDetailModal(listing: GlassesListing): HTMLElement {
-  const m = scorePrescriptionMatch(queryRight, queryLeft, queryPd, listing);
+  const m = scorePrescriptionMatch(queryRight, queryLeft, queryPd, listing, queryAdd, queryTolerance);
   const cut = calculatePlatformCut(listing.askingPriceInr);
   const shipOpt = SHIPPING_OPTIONS[detailShipping];
   const buyerTotal = listing.askingPriceInr + shipOpt.costInr;
@@ -1523,19 +1693,35 @@ function buildListingDetailModal(listing: GlassesListing): HTMLElement {
   const isOwnerListing = !isCloudListing || (Boolean(cloudUser) && listing.ownerId === cloudUser?.uid);
   const canRequestCloudDeal = !isCloudListing || (Boolean(cloudUser) && listing.ownerId !== cloudUser?.uid);
 
+  const detCloudId = isCloudListing && cloudUser ? makeCloudDealId(listing.id, cloudUser.uid) : null;
+  const existingCloudDeal = detCloudId ? state.deals.find((d) => d.id === detCloudId) : undefined;
+
   const dealBtn = el(
     'button',
     { type: 'button', class: 'btn btn-primary', style: 'width:100%;', 'data-testid': 'modal-request-deal-btn' },
-    listing.sold
-      ? 'Already Sold'
-      : isCloudListing && !cloudUser
-        ? `Sign in to Request Deal · ${formatInr(buyerTotal)}`
-        : isCloudListing && listing.ownerId === cloudUser?.uid
-          ? 'Your Cloud Listing (Buyers can request)'
-          : `Request Deal · ${formatInr(buyerTotal)}`,
+    existingCloudDeal
+      ? `Open Existing Exchange (${DEAL_LABELS[existingCloudDeal.status]})`
+      : listing.sold
+        ? 'Already Sold'
+        : isCloudListing && !cloudUser
+          ? `Sign in to Request Deal · ${formatInr(buyerTotal)}`
+          : isCloudListing && listing.ownerId === cloudUser?.uid
+            ? 'Your Cloud Listing (Buyers can request)'
+            : `Request Deal · ${formatInr(buyerTotal)}`,
   );
-  if (listing.sold || (isCloudListing && cloudUser && listing.ownerId === cloudUser.uid)) dealBtn.disabled = true;
+  if (!existingCloudDeal && (listing.sold || (isCloudListing && cloudUser && listing.ownerId === cloudUser.uid))) {
+    dealBtn.disabled = true;
+  }
   dealBtn.addEventListener('click', () => {
+    if (existingCloudDeal) {
+      detailListingId = null;
+      activeDealId = existingCloudDeal.id;
+      activeTab = 'deals';
+      attachDealMessagesSub(existingCloudDeal.id);
+      showToast(`Opening existing exchange ${existingCloudDeal.id} (${DEAL_LABELS[existingCloudDeal.status]}).`);
+      render();
+      return;
+    }
     if (isCloudListing && !cloudUser) {
       void handleCloudSignIn();
       return;
@@ -1546,9 +1732,10 @@ function buildListingDetailModal(listing: GlassesListing): HTMLElement {
       showToast(res.error ?? 'Could not create deal.');
       return;
     }
-    if (isCloudListing && cloudUser && listing.ownerId) {
+    if (isCloudListing && cloudUser && listing.ownerId && detCloudId) {
       const cloudDeal = {
         ...res.deal,
+        id: detCloudId,
         buyerId: cloudUser.uid,
         sellerId: listing.ownerId,
         isCloud: true,
@@ -1616,6 +1803,18 @@ function buildListingDetailModal(listing: GlassesListing): HTMLElement {
   });
 
   const ownerControls = isOwnerListing ? el('div', { class: 'nav-actions' }, editBtn, soldBtn, delBtn) : null;
+  const explainList = el('ul', {}, ...m.explanation.map((line) => el('li', {}, line)));
+  const detailMeta = [
+    listing.id,
+    listing.brand ? listing.brand : null,
+    `@${listing.sellerAlias}`,
+    listing.city,
+    listing.frameStyle,
+    listing.frameSize,
+    listing.isCloud ? 'Cloud' : 'Demo Sample',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   const backdrop = el(
     'div',
@@ -1624,12 +1823,12 @@ function buildListingDetailModal(listing: GlassesListing): HTMLElement {
       'div',
       { class: 'modal' },
       el('div', { class: 'listing-top' }, el('h2', {}, listing.title), closeBtn),
-      el('p', { class: 'card-subtitle' }, `${listing.id} · @${listing.sellerAlias} · ${listing.city} · ${listing.frameStyle} · ${listing.frameSize}`),
+      el('p', { class: 'card-subtitle' }, detailMeta),
       listing.photoDataUrl && validateSafeImageDataUrl(listing.photoDataUrl)
         ? el('div', { class: 'glasses-visual', style: 'height:170px;margin-bottom:12px;' }, el('img', { src: listing.photoDataUrl, alt: listing.title }))
         : el('div', { class: 'glasses-visual', style: 'margin-bottom:12px;' }, glassesIconSvg(40)),
       listing.notes ? el('p', { style: 'font-size:0.85rem;margin:0 0 10px;' }, listing.notes) : null,
-      el('h3', {}, `Optical Match: ${m.tier} (${m.score}%)`),
+      el('h3', {}, `Optical Match: ${m.tier} (${m.score}% · ${TOLERANCE_PRESETS[m.toleranceUsed].label} Preset)`),
       el(
         'div',
         { class: 'rx-table', style: 'margin-bottom:10px;' },
@@ -1646,15 +1845,22 @@ function buildListingDetailModal(listing: GlassesListing): HTMLElement {
         el('span', {}, `${m.deltaLeftSph.toFixed(2)} / ${m.deltaLeftCyl.toFixed(2)}`),
         el('span', {}, `${m.deltaLeftAxis}°`),
       ),
-      el('div', { style: 'font-size:0.78rem;color:var(--text-muted);margin-bottom:10px;' }, `PD: ${listing.pdMm ?? 'N/A'} mm (Δ${m.deltaPd ?? 'N/A'}) · ADD: ${listing.addPower !== null ? formatDiopter(listing.addPower) : 'None'}`),
-      el('div', { class: 'field', style: 'margin-bottom:10px;' }, el('label', { for: 'detail-ship-sel' }, 'Handover / shipping option'), shipSel),
+      el(
+        'div',
+        { style: 'font-size:0.78rem;color:var(--text-muted);margin-bottom:8px;' },
+        `PD: ${listing.pdMm ?? 'N/A'} mm (Δ${m.deltaPd ?? 'N/A'}) · ADD: ${listing.addPower !== null ? formatDiopter(listing.addPower) : 'None'}${m.deltaAdd !== null ? ` (Δ${m.deltaAdd.toFixed(2)} D)` : ''}`,
+      ),
+      el('div', { class: 'explain-box', style: 'margin-bottom:8px;' }, el('strong', { style: 'color:var(--text);' }, 'Why this score?'), explainList),
+      el('div', { class: 'warning-note', style: 'margin-bottom:10px;' }, m.medicalWarning),
+      el('div', { class: 'field', style: 'margin-bottom:10px;' }, el('label', { for: 'detail-ship-sel' }, 'Handover / shipping option (sample estimate)'), shipSel),
       el(
         'div',
         { class: 'payout-box' },
-        el('div', { class: 'payout-row' }, el('span', {}, 'Item price'), el('strong', {}, formatInr(listing.askingPriceInr))),
-        el('div', { class: 'payout-row' }, el('span', {}, shipOpt.label), el('strong', {}, formatInr(shipOpt.costInr))),
-        el('div', { class: 'payout-row' }, el('span', {}, 'Platform cut (10%)'), el('strong', {}, formatInr(cut.commissionInr))),
+        el('div', { class: 'payout-row' }, el('span', {}, 'Gross item price'), el('strong', {}, formatInr(listing.askingPriceInr))),
+        el('div', { class: 'payout-row' }, el('span', {}, 'Platform fee (10%)'), el('strong', {}, formatInr(cut.commissionInr))),
         el('div', { class: 'payout-row', style: 'color:var(--success);font-weight:800;' }, el('span', {}, 'Seller net payout'), el('span', {}, formatInr(cut.sellerPayoutInr))),
+        el('div', { class: 'payout-row' }, el('span', {}, `${shipOpt.label} (est.)`), el('strong', {}, formatInr(shipOpt.costInr))),
+        el('div', { style: 'font-size:0.73rem;color:var(--text-muted);margin-top:4px;' }, 'No live payments or escrow are active yet — settle directly after optometrist verification.'),
       ),
       dealBtn,
       el('div', { class: 'nav-actions', style: 'margin-top:12px;justify-content:space-between;' }, shareBtn, ownerControls),
@@ -1795,6 +2001,24 @@ function buildDealWorkspaceModal(dealId: string): HTMLElement | null {
       });
   });
 
+  const chatOpen = deal.status !== 'completed' && deal.status !== 'cancelled';
+  const reasonBanner = deal.disputeReason
+    ? el('div', { class: 'dispute-note', style: 'margin-bottom:10px;' }, `Dispute flagged (manual review — no live escrow/refund): ${deal.disputeReason}`)
+    : deal.cancelReason
+      ? el('div', { class: 'warning-note', style: 'margin-bottom:10px;' }, `Cancellation reason: ${deal.cancelReason}`)
+      : null;
+
+  const timelineEl =
+    deal.timeline && deal.timeline.length > 0
+      ? el(
+          'ul',
+          { class: 'timeline-list', 'data-testid': 'deal-timeline' },
+          ...deal.timeline.map((ev) =>
+            el('li', { class: 'timeline-item' }, el('div', { class: 'timeline-meta' }, `${ev.at.slice(0, 16).replace('T', ' ')} · @${ev.actor}`), el('div', {}, ev.note)),
+          ),
+        )
+      : null;
+
   const backdrop = el(
     'div',
     { class: 'modal-backdrop', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Deal ${deal.id} workspace` },
@@ -1803,14 +2027,140 @@ function buildDealWorkspaceModal(dealId: string): HTMLElement | null {
       { class: 'modal' },
       el('div', { class: 'listing-top' }, el('h2', {}, `${deal.id} · ${deal.listingTitle}`), closeBtn),
       el('p', { class: 'card-subtitle' }, `Buyer @${deal.buyerAlias} ↔ Seller @${deal.sellerAlias} · Status: ${DEAL_LABELS[deal.status]}`),
+      reasonBanner,
+      el('div', { class: 'warning-note', style: 'margin-bottom:10px;' }, 'Payments, escrow, and automated refunds are NOT live yet. Always verify lenses with a licensed optometrist.'),
       el('h3', {}, 'Optometrist Verification Checklist'),
       checklistEl,
+      timelineEl ? el('h3', {}, 'Transaction History') : null,
+      timelineEl,
       el('h3', {}, deal.isCloud ? 'Buyer–Seller Messages (Cloud Synced)' : 'Buyer–Seller Messages (Local Demo Thread)'),
       chatBox,
-      sendForm,
+      chatOpen ? sendForm : el('p', { class: 'card-subtitle' }, 'This exchange is closed — new messages are disabled.'),
       el('div', { class: 'nav-actions' }, markSoldBtn, receiptBtn, printBtn),
     ),
   );
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) close();
+  });
+  return backdrop;
+}
+
+function buildCancelDealModal(dealId: string): HTMLElement | null {
+  const deal = state.deals.find((d) => d.id === dealId);
+  if (!deal) return null;
+  const close = (): void => {
+    cancelDealModalId = null;
+    render();
+  };
+  const sel = el('select', { id: 'cancel-reason-sel', class: 'select', 'aria-label': 'Cancellation reason' });
+  for (const r of CANCEL_REASONS) {
+    const opt = el('option', { value: r }, r);
+    if (r === cancelReasonChoice) opt.selected = true;
+    sel.append(opt);
+  }
+  sel.addEventListener('change', () => {
+    cancelReasonChoice = sel.value;
+  });
+  const noteInp = el('input', { id: 'cancel-custom-inp', type: 'text', class: 'input', maxlength: '120', placeholder: 'Optional note (e.g., lens power off by 0.75D)...' });
+  noteInp.value = cancelCustomNote;
+  noteInp.addEventListener('input', () => {
+    cancelCustomNote = noteInp.value;
+  });
+  const confirmBtn = el('button', { type: 'button', class: 'btn btn-danger', 'data-testid': 'confirm-cancel-deal-btn' }, 'Confirm Cancellation');
+  confirmBtn.addEventListener('click', () => {
+    const fullReason = sanitizeText(cancelCustomNote ? `${cancelReasonChoice} — ${cancelCustomNote}` : cancelReasonChoice, 160);
+    if (cloudUser && deal.isCloud) {
+      void updateDealCloud(deal.id, { status: 'cancelled', cancelReason: fullReason })
+        .then(() => {
+          showToast('Cloud exchange cancelled.');
+          close();
+        })
+        .catch((err) => {
+          cloudSyncError = err instanceof Error ? err.message : String(err);
+          close();
+        });
+      return;
+    }
+    state = cancelDeal(state, deal.id, fullReason, state.activeHandle);
+    persist();
+    showToast('Exchange cancelled.');
+    close();
+  });
+  const backdrop = el(
+    'div',
+    { class: 'modal-backdrop', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Cancel exchange' },
+    el(
+      'div',
+      { class: 'modal' },
+      el('h2', {}, `Cancel ${deal.id}?`),
+      el('p', { class: 'card-subtitle' }, 'Select a reason to keep the transaction history transparent. No automated refunds apply because payments are not live.'),
+      el('div', { class: 'field', style: 'margin-bottom:10px;' }, el('label', { for: 'cancel-reason-sel' }, 'Reason'), sel),
+      el('div', { class: 'field', style: 'margin-bottom:12px;' }, el('label', { for: 'cancel-custom-inp' }, 'Additional note (optional)'), noteInp),
+      el('div', { class: 'nav-actions' }, confirmBtn, el('button', { type: 'button', class: 'btn', 'data-testid': 'dismiss-cancel-modal' }, 'Keep Active')),
+    ),
+  );
+  backdrop.querySelector('[data-testid="dismiss-cancel-modal"]')?.addEventListener('click', close);
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) close();
+  });
+  return backdrop;
+}
+
+function buildDisputeDealModal(dealId: string): HTMLElement | null {
+  const deal = state.deals.find((d) => d.id === dealId);
+  if (!deal) return null;
+  const close = (): void => {
+    disputeDealModalId = null;
+    render();
+  };
+  const sel = el('select', { id: 'dispute-reason-sel', class: 'select', 'aria-label': 'Dispute reason' });
+  for (const r of DISPUTE_REASONS) {
+    const opt = el('option', { value: r }, r);
+    if (r === disputeReasonChoice) opt.selected = true;
+    sel.append(opt);
+  }
+  sel.addEventListener('change', () => {
+    disputeReasonChoice = sel.value;
+  });
+  const noteInp = el('input', { id: 'dispute-custom-inp', type: 'text', class: 'input', maxlength: '140', placeholder: 'Describe issue for manual review...' });
+  noteInp.value = disputeCustomNote;
+  noteInp.addEventListener('input', () => {
+    disputeCustomNote = noteInp.value;
+  });
+  const confirmBtn = el('button', { type: 'button', class: 'btn btn-danger', 'data-testid': 'confirm-dispute-deal-btn' }, 'Flag for Manual Review');
+  confirmBtn.addEventListener('click', () => {
+    const fullReason = sanitizeText(disputeCustomNote ? `${disputeReasonChoice} — ${disputeCustomNote}` : disputeReasonChoice, 200);
+    if (cloudUser && deal.isCloud) {
+      void updateDealCloud(deal.id, { status: 'disputed', disputeReason: fullReason })
+        .then(() => {
+          showToast('Exchange flagged as disputed (manual review).');
+          close();
+        })
+        .catch((err) => {
+          cloudSyncError = err instanceof Error ? err.message : String(err);
+          close();
+        });
+      return;
+    }
+    state = flagDealDispute(state, deal.id, fullReason, state.activeHandle);
+    persist();
+    showToast('Exchange flagged as disputed (manual review).');
+    close();
+  });
+  const backdrop = el(
+    'div',
+    { class: 'modal-backdrop', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Flag exchange issue' },
+    el(
+      'div',
+      { class: 'modal' },
+      el('h2', {}, `Flag Issue on ${deal.id}`),
+      el('div', { class: 'dispute-note', style: 'margin-bottom:10px;' }, 'Important: LensSwap does NOT hold funds in escrow or issue automated refunds. Flagging records the issue for direct buyer–seller resolution.'),
+      el('div', { class: 'field', style: 'margin-bottom:10px;' }, el('label', { for: 'dispute-reason-sel' }, 'Issue category'), sel),
+      el('div', { class: 'field', style: 'margin-bottom:12px;' }, el('label', { for: 'dispute-custom-inp' }, 'Details (optional)'), noteInp),
+      el('div', { class: 'nav-actions' }, confirmBtn, el('button', { type: 'button', class: 'btn', 'data-testid': 'dismiss-dispute-modal' }, 'Close')),
+    ),
+  );
+  backdrop.querySelector('[data-testid="dismiss-dispute-modal"]')?.addEventListener('click', close);
   backdrop.addEventListener('click', (e) => {
     if (e.target === backdrop) close();
   });
@@ -1844,8 +2194,115 @@ function buildRxGuideModal(): HTMLElement {
       'div',
       { class: 'modal' },
       el('div', { class: 'listing-top' }, el('h2', {}, 'How to Read Your Prescription'), closeBtn),
-      el('p', { class: 'card-subtitle' }, 'Copy values from your optometrist slip. Matching is informational only.'),
+      el('p', { class: 'card-subtitle' }, 'Copy values from your optometrist slip. Matching is informational only — never medical approval.'),
       entries,
+    ),
+  );
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) close();
+  });
+  return backdrop;
+}
+
+function buildPrivacyModal(): HTMLElement {
+  const close = (): void => {
+    showPrivacyModal = false;
+    deleteConfirmChecked = false;
+    render();
+  };
+  const closeBtn = el('button', { type: 'button', class: 'btn btn-sm', 'aria-label': 'Close privacy and data modal' }, 'Close');
+  closeBtn.addEventListener('click', close);
+
+  const exportJsonBtn = el('button', { type: 'button', class: 'btn btn-primary btn-sm' }, 'Export JSON');
+  exportJsonBtn.addEventListener('click', () => {
+    downloadFile(serializeState(state), `lensswap-india-export-${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
+    showToast('Exported JSON copy of your visible data.');
+  });
+
+  const exportCsvBtn = el('button', { type: 'button', class: 'btn btn-sm' }, 'Export CSV');
+  exportCsvBtn.addEventListener('click', () => {
+    downloadFile(dealsToCsv(state.deals), `lensswap-exchanges-${new Date().toISOString().slice(0, 10)}.csv`, 'text/csv');
+    showToast('Exported exchange CSV.');
+  });
+
+  const confirmCb = el('input', { type: 'checkbox', id: 'delete-confirm-cb', 'data-testid': 'delete-confirm-cb' });
+  confirmCb.checked = deleteConfirmChecked;
+  confirmCb.addEventListener('change', () => {
+    deleteConfirmChecked = confirmCb.checked;
+    render();
+  });
+
+  const deleteAllBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn-danger btn-sm', 'data-testid': 'delete-my-data-btn' },
+    isDeletingData ? 'Deleting...' : cloudUser ? 'Delete My Cloud & Local Data' : 'Delete All Local Data',
+  );
+  if (!deleteConfirmChecked || isDeletingData) deleteAllBtn.disabled = true;
+  deleteAllBtn.addEventListener('click', () => {
+    if (!deleteConfirmChecked || isDeletingData) return;
+    isDeletingData = true;
+    render();
+    const finishLocal = (msg: string): void => {
+      state = clearLocalData();
+      localBaselineListings = [];
+      cloudListings = [];
+      detailListingId = null;
+      activeDealId = null;
+      isDeletingData = false;
+      deleteConfirmChecked = false;
+      showPrivacyModal = false;
+      showToast(msg);
+      render();
+    };
+    if (cloudUser) {
+      void deleteMyCloudData(cloudUser.uid)
+        .then((res) => finishLocal(`Deleted ${res.deletedCount} cloud records and cleared local browser data.`))
+        .catch((err) => {
+          isDeletingData = false;
+          cloudSyncError = err instanceof Error ? err.message : String(err);
+          render();
+        });
+    } else {
+      finishLocal('Cleared all local browser data.');
+    }
+  });
+
+  const backdrop = el(
+    'div',
+    { class: 'modal-backdrop', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Privacy, transparency, and data controls' },
+    el(
+      'div',
+      { class: 'modal' },
+      el('div', { class: 'listing-top' }, el('h2', {}, 'Privacy, Transparency & Your Data'), closeBtn),
+      el(
+        'div',
+        { class: 'explain-box', style: 'margin-bottom:10px;' },
+        el('strong', { style: 'color:var(--text);' }, 'What is live vs simulated'),
+        el(
+          'ul',
+          {},
+          el('li', {}, 'Live when signed in: Firebase Auth (Google Sign-In) & Cloud Firestore database (lensswap-india-db).'),
+          el('li', {}, 'NOT live: payment collection, escrow, automated refunds, courier API tracking, and affiliated optometrist bookings.'),
+          el('li', {}, 'Demo records: listings marked "Demo Sample", city verification fee estimates, and sample alerts are illustrative only.'),
+          el('li', {}, 'Medical notice: Rx match scores are informational only — never medical advice. Verify lenses with a licensed optometrist.'),
+        ),
+      ),
+      el(
+        'div',
+        { class: 'explain-box', style: 'margin-bottom:12px;' },
+        el('strong', { style: 'color:var(--text);' }, 'Privacy protections'),
+        el(
+          'ul',
+          {},
+          el('li', {}, 'No email addresses, phone numbers, or home addresses are stored in Firestore profiles.'),
+          el('li', {}, 'Uploaded photos are auto-compressed on-device via canvas (stripping EXIF location metadata).'),
+          el('li', {}, 'Two-party exchange records remain immutable for audit safety when you delete your profile/listings/alerts.'),
+        ),
+      ),
+      el('div', { class: 'nav-actions', style: 'margin-bottom:14px;' }, exportJsonBtn, exportCsvBtn),
+      el('h3', {}, 'Delete Your Data'),
+      el('label', { class: 'check-row', style: 'margin-bottom:10px;' }, confirmCb, el('span', {}, 'I understand this removes my profile, wishlist, alerts, listings, and local browser data.')),
+      deleteAllBtn,
     ),
   );
   backdrop.addEventListener('click', (e) => {
@@ -1905,10 +2362,10 @@ function render(): void {
       'span',
       {},
       cloudUser
-        ? 'Cloud Live (Firebase Auth + Firestore, no real payments) · Verify prescription & PD with a licensed optometrist.'
-        : 'Sample Preview mode · Sign in with Google for cross-device sync · Verify prescription & PD with a licensed optometrist.',
+        ? 'Cloud Live (Firebase Auth + Firestore · no live payments/escrow) · Verify Rx & PD with a licensed optometrist.'
+        : 'Demo Preview · Sign in with Google for cloud sync · No live payments/escrow · Verify Rx & PD with a licensed optometrist.',
     ),
-    el('span', { class: 'badge badge-accent' }, '10% Platform Cut'),
+    el('span', { class: 'badge badge-accent' }, '10% Fee Estimate'),
   );
 
   let errorBanner: HTMLElement | null = null;
@@ -1953,12 +2410,24 @@ function render(): void {
   else if (activeTab === 'alerts') main.append(buildAlertsView());
   else main.append(buildOptometristsView());
 
+  const privacyBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn-sm', style: 'margin-left:8px;', 'data-testid': 'open-privacy-modal' },
+    'Privacy & Data',
+  );
+  privacyBtn.addEventListener('click', () => {
+    showPrivacyModal = true;
+    deleteConfirmChecked = false;
+    render();
+  });
+
   const footer = el(
     'footer',
     { class: 'footer' },
     'Original clean-room implementation inspired by ',
     el('a', { href: 'https://www.instagram.com/reel/DgXkjJYRvTI/', target: '_blank', rel: 'noopener noreferrer' }, '@uvichar_'),
     cloudUser ? ' · MIT Licensed · Firebase Auth + Cloud Firestore.' : ' · MIT Licensed · Local preview + optional Google Sign-In.',
+    privacyBtn,
   );
 
   root.append(el('div', { class: 'shell' }, notice, errorBanner, buildHeader(), main, footer));
@@ -1972,7 +2441,16 @@ function render(): void {
     const modal = buildDealWorkspaceModal(activeDealId);
     if (modal) root.append(modal);
   }
+  if (cancelDealModalId) {
+    const modal = buildCancelDealModal(cancelDealModalId);
+    if (modal) root.append(modal);
+  }
+  if (disputeDealModalId) {
+    const modal = buildDisputeDealModal(disputeDealModalId);
+    if (modal) root.append(modal);
+  }
   if (showRxGuide) root.append(buildRxGuideModal());
+  if (showPrivacyModal) root.append(buildPrivacyModal());
   if (showResetConfirm) root.append(buildResetConfirmModal());
   renderToast();
 
@@ -2003,6 +2481,16 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   if (e.key !== 'Escape') return;
   if (showResetConfirm) {
     showResetConfirm = false;
+    render();
+  } else if (showPrivacyModal) {
+    showPrivacyModal = false;
+    deleteConfirmChecked = false;
+    render();
+  } else if (disputeDealModalId) {
+    disputeDealModalId = null;
+    render();
+  } else if (cancelDealModalId) {
+    cancelDealModalId = null;
     render();
   } else if (showRxGuide) {
     showRxGuide = false;

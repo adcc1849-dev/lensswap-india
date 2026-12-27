@@ -21,6 +21,7 @@
         "id": { "type": "string", "maxLength": 64 },
         "ownerId": { "type": "string", "maxLength": 128 },
         "title": { "type": "string", "maxLength": 80 },
+        "brand": { "type": "string", "maxLength": 40, "description": "Optional frame brand" },
         "sellerAlias": { "type": "string", "maxLength": 40 },
         "city": { "type": "string", "maxLength": 50 },
         "rightEye": { "type": "object", "description": "{ sph, cyl, axis }" },
@@ -94,7 +95,7 @@
       "description": "Two-party eyewear exchange record shared strictly between buyerId and sellerId.",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 64 },
+        "id": { "type": "string", "maxLength": 200 },
         "listingId": { "type": "string", "maxLength": 64 },
         "listingTitle": { "type": "string", "maxLength": 80 },
         "buyerId": { "type": "string", "maxLength": 128 },
@@ -112,8 +113,10 @@
         "matchTier": { "type": "string", "enum": ["Exact Match", "Close Fit", "Frame Reuse"] },
         "status": {
           "type": "string",
-          "enum": ["requested", "optometrist_check", "confirmed", "shipped_ready", "completed", "cancelled"]
+          "enum": ["requested", "optometrist_check", "confirmed", "shipped_ready", "completed", "cancelled", "disputed"]
         },
+        "cancelReason": { "type": "string", "maxLength": 160, "description": "Optional cancellation reason" },
+        "disputeReason": { "type": "string", "maxLength": 200, "description": "Optional manual dispute reason (no live escrow)" },
         "checklist": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

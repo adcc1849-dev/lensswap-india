@@ -1,11 +1,13 @@
 import {
   BuyerAlert,
   GlassesListing,
+  MatchTolerance,
   PLATFORM_COMMISSION_RATE,
   SAMPLE_ALERTS,
   SAMPLE_LISTINGS,
   SHIPPING_OPTIONS,
   ShippingMethod,
+  TOLERANCE_PRESETS,
 } from './data';
 import {
   EyePower,
@@ -26,7 +28,8 @@ export type DealStatus =
   | 'confirmed'
   | 'shipped_ready'
   | 'completed'
-  | 'cancelled';
+  | 'cancelled'
+  | 'disputed';
 
 export const DEAL_FLOW: DealStatus[] = [
   'requested',
@@ -43,6 +46,7 @@ export const DEAL_LABELS: Record<DealStatus, string> = {
   shipped_ready: 'Ready / Shipped',
   completed: 'Completed',
   cancelled: 'Cancelled',
+  disputed: 'Disputed (Manual Review)',
 };
 
 export interface OptometristChecklist {
@@ -58,6 +62,12 @@ export interface DealMessage {
   text: string;
   createdAt: string;
   senderId?: string;
+}
+
+export interface DealTimelineEvent {
+  at: string;
+  actor: string;
+  note: string;
 }
 
 export interface ExchangeDeal {
@@ -79,6 +89,9 @@ export interface ExchangeDeal {
   status: DealStatus;
   checklist: OptometristChecklist;
   messages: DealMessage[];
+  cancelReason?: string;
+  disputeReason?: string;
+  timeline?: DealTimelineEvent[];
   buyerId?: string;
   sellerId?: string;
   isCloud?: boolean;
@@ -88,6 +101,7 @@ export interface MatchResult {
   listing: GlassesListing;
   score: number;
   tier: 'Exact Match' | 'Close Fit' | 'Frame Reuse';
+  toleranceUsed: MatchTolerance;
   deltaRightSph: number;
   deltaLeftSph: number;
   deltaRightCyl: number;
@@ -95,6 +109,9 @@ export interface MatchResult {
   deltaRightAxis: number;
   deltaLeftAxis: number;
   deltaPd: number | null;
+  deltaAdd: number | null;
+  explanation: string[];
+  medicalWarning: string;
   savingsPct: number;
 }
 
@@ -150,11 +167,15 @@ export function createDefaultState(): AppState {
           frameInspected: true,
           sanitized: false,
         },
+        timeline: [
+          { at: '2026-12-25T11:00:00.000Z', actor: 'ananya_ind', note: 'Requested exchange (demo deal)' },
+          { at: '2026-12-25T11:10:00.000Z', actor: 'aarav_blr', note: 'Moved to Optometrist Check' },
+        ],
         messages: [
           {
             id: 'MSG-1',
             senderAlias: 'aarav_blr',
-            text: 'Hi! Frame comes with the original hard case. Happy to meet at Indiranagar Optical Care.',
+            text: 'Demo message: Frame comes with the original hard case. Happy to meet at a local optical shop for verification.',
             createdAt: '2026-12-25T11:15:00.000Z',
           },
         ],
@@ -185,7 +206,10 @@ export function scorePrescriptionMatch(
   queryLeft: EyePower,
   queryPd: number | null,
   listing: GlassesListing,
+  queryAdd: number | null = null,
+  tolerance: MatchTolerance = 'standard',
 ): MatchResult {
+  const preset = TOLERANCE_PRESETS[tolerance];
   const drSph = Math.abs(queryRight.sph - listing.rightEye.sph);
   const dlSph = Math.abs(queryLeft.sph - listing.leftEye.sph);
   const drCyl = Math.abs(queryRight.cyl - listing.rightEye.cyl);
@@ -199,23 +223,67 @@ export function scorePrescriptionMatch(
       ? 0
       : Math.min(Math.abs(queryLeft.axis - listing.leftEye.axis), 180 - Math.abs(queryLeft.axis - listing.leftEye.axis));
   const deltaPd = queryPd !== null && listing.pdMm !== null ? Math.abs(queryPd - listing.pdMm) : null;
+  const deltaAdd =
+    queryAdd !== null && listing.addPower !== null
+      ? Math.round(Math.abs(queryAdd - listing.addPower) * 100) / 100
+      : queryAdd !== null && listing.addPower === null
+        ? Math.round(Math.abs(queryAdd) * 100) / 100
+        : queryAdd === null && listing.addPower !== null
+          ? Math.round(Math.abs(listing.addPower) * 100) / 100
+          : null;
 
-  const penalty = (drSph + dlSph) * 30 + (drCyl + dlCyl) * 28 + (drAxis + dlAxis) * 0.4 + (deltaPd !== null ? deltaPd * 4 : 0);
+  const addPenalty = deltaAdd !== null && deltaAdd > 0 ? deltaAdd * 18 : 0;
+  const penalty =
+    (drSph + dlSph) * 30 +
+    (drCyl + dlCyl) * 28 +
+    (drAxis + dlAxis) * 0.4 +
+    (deltaPd !== null ? deltaPd * 4 : 0) +
+    addPenalty;
   const rawScore = Math.max(0, Math.min(100, Math.round(100 - penalty)));
+
+  const explanation: string[] = [];
+  if (listing.condition === 'Frame Only') {
+    explanation.push('Frame Only listing: no prescription lenses included; scored for frame reuse.');
+  } else {
+    explanation.push(
+      `R eye ΔSPH ${drSph.toFixed(2)}, ΔCYL ${drCyl.toFixed(2)}, ΔAXIS ${Math.round(drAxis)}° · L eye ΔSPH ${dlSph.toFixed(2)}, ΔCYL ${dlCyl.toFixed(2)}, ΔAXIS ${Math.round(dlAxis)}°`,
+    );
+    if (deltaPd !== null) {
+      explanation.push(`PD difference: ${deltaPd.toFixed(1)} mm (preset limit ±${preset.maxPd.toFixed(1)} mm).`);
+    } else {
+      explanation.push('PD not provided on both sides — measure PD before wearing.');
+    }
+    if (deltaAdd !== null && deltaAdd > 0) {
+      explanation.push(`Reading ADD mismatch: Δ${deltaAdd.toFixed(2)} D (listed ${listing.addPower !== null ? formatDiopter(listing.addPower) : 'none'} vs yours ${queryAdd !== null ? formatDiopter(queryAdd) : 'none'}).`);
+    }
+  }
+
   let tier: MatchResult['tier'] = 'Frame Reuse';
+  const addOk = deltaAdd === null || deltaAdd === 0;
   if (
     listing.condition !== 'Frame Only' &&
-    drSph === 0 &&
-    dlSph === 0 &&
-    drCyl <= 0.25 &&
-    dlCyl <= 0.25 &&
-    drAxis <= 10 &&
-    dlAxis <= 10 &&
-    (deltaPd === null || deltaPd <= 1.5)
+    drSph <= preset.maxSph &&
+    dlSph <= preset.maxSph &&
+    drCyl <= preset.maxCyl &&
+    dlCyl <= preset.maxCyl &&
+    drAxis <= preset.maxAxis &&
+    dlAxis <= preset.maxAxis &&
+    (deltaPd === null || deltaPd <= preset.maxPd) &&
+    addOk
   ) {
     tier = 'Exact Match';
-  } else if (listing.condition !== 'Frame Only' && drSph <= 0.5 && dlSph <= 0.5 && drCyl <= 0.5 && dlCyl <= 0.5) {
+    explanation.push(`Within ${preset.label} tolerance preset (${preset.detail})`);
+  } else if (
+    listing.condition !== 'Frame Only' &&
+    drSph <= Math.max(0.5, preset.maxSph) &&
+    dlSph <= Math.max(0.5, preset.maxSph) &&
+    drCyl <= Math.max(0.5, preset.maxCyl) &&
+    dlCyl <= Math.max(0.5, preset.maxCyl)
+  ) {
     tier = 'Close Fit';
+    explanation.push(`Close optical range, outside ${preset.label} exact limits — verify comfort or fit new lenses.`);
+  } else if (listing.condition !== 'Frame Only') {
+    explanation.push('Outside lens tolerance — recommended for Frame Reuse (fit fresh lenses locally).');
   }
 
   const savingsPct =
@@ -227,6 +295,7 @@ export function scorePrescriptionMatch(
     listing,
     score: listing.condition === 'Frame Only' ? Math.min(rawScore, 60) : rawScore,
     tier,
+    toleranceUsed: tolerance,
     deltaRightSph: Math.round(drSph * 100) / 100,
     deltaLeftSph: Math.round(dlSph * 100) / 100,
     deltaRightCyl: Math.round(drCyl * 100) / 100,
@@ -234,6 +303,10 @@ export function scorePrescriptionMatch(
     deltaRightAxis: Math.round(drAxis),
     deltaLeftAxis: Math.round(dlAxis),
     deltaPd: deltaPd !== null ? Math.round(deltaPd * 10) / 10 : null,
+    deltaAdd,
+    explanation,
+    medicalWarning:
+      'Informational score only — not medical approval. Verify lenses, PD, and fit with a licensed optometrist before daily wear.',
     savingsPct,
   };
 }
@@ -242,6 +315,8 @@ export interface MatchQuery {
   rightEye: EyePower;
   leftEye: EyePower;
   pdMm: number | null;
+  addPower?: number | null;
+  tolerance?: MatchTolerance;
   preferredSize: FrameSize | 'Any';
   maxBudgetInr: number;
   search?: string;
@@ -250,6 +325,7 @@ export interface MatchQuery {
   frameStyle?: string;
   tierFilter?: string;
   frameOnlyMode?: boolean;
+  hideSamples?: boolean;
   onlyWishlisted?: boolean;
   wishlistIds?: string[];
   includeSold?: boolean;
@@ -259,9 +335,12 @@ export interface MatchQuery {
 export function findMatches(listings: GlassesListing[], query: MatchQuery): MatchResult[] {
   const q = (query.search ?? '').trim().toLowerCase();
   const wish = new Set(query.wishlistIds ?? []);
+  const tol = query.tolerance ?? 'standard';
+  const qAdd = query.addPower ?? null;
 
   const results = listings
     .filter((l) => (query.includeSold ? true : !l.sold))
+    .filter((l) => (query.hideSamples ? Boolean(l.isCloud) : true))
     .filter((l) => query.preferredSize === 'Any' || l.frameSize === query.preferredSize)
     .filter((l) => l.askingPriceInr <= query.maxBudgetInr)
     .filter((l) => !query.city || query.city === 'All' || l.city === query.city)
@@ -270,10 +349,10 @@ export function findMatches(listings: GlassesListing[], query: MatchQuery): Matc
     .filter((l) => !query.onlyWishlisted || wish.has(l.id))
     .filter((l) => {
       if (!q) return true;
-      const hay = `${l.title} ${l.city} ${l.sellerAlias} ${l.frameStyle} ${l.notes}`.toLowerCase();
+      const hay = `${l.title} ${l.brand ?? ''} ${l.city} ${l.sellerAlias} ${l.frameStyle} ${l.notes}`.toLowerCase();
       return hay.includes(q);
     })
-    .map((l) => scorePrescriptionMatch(query.rightEye, query.leftEye, query.pdMm, l))
+    .map((l) => scorePrescriptionMatch(query.rightEye, query.leftEye, query.pdMm, l, qAdd, tol))
     .filter((m) => !query.tierFilter || query.tierFilter === 'All' || m.tier === query.tierFilter);
 
   const sortBy = query.frameOnlyMode ? (query.sortBy === 'best' ? 'price_asc' : query.sortBy) : query.sortBy;
@@ -302,6 +381,7 @@ function makeId(prefix: string): string {
 
 export interface ListingInput {
   title: string;
+  brand?: string;
   sellerAlias: string;
   city: string;
   rightEye: EyePower;
@@ -319,7 +399,8 @@ export interface ListingInput {
 
 function validateListingInput(input: ListingInput): { ok: true; clean: ListingInput } | { ok: false; error: string } {
   const title = sanitizeText(input.title, 60);
-  const sellerAlias = sanitizeText(input.sellerAlias, 32).replace(/^@/, '');
+  const brand = sanitizeText(input.brand ?? '', 40);
+  const sellerAlias = sanitizeText(input.sellerAlias, 40).replace(/^@/, '');
   const city = sanitizeText(input.city, 40);
   const notes = sanitizeText(input.notes ?? '', 240);
   if (title.length < 3) return { ok: false, error: 'Listing title must be at least 3 characters.' };
@@ -347,6 +428,7 @@ function validateListingInput(input: ListingInput): { ok: true; clean: ListingIn
     clean: {
       ...input,
       title,
+      brand,
       sellerAlias,
       city,
       rightEye: rEye.value,
@@ -371,6 +453,7 @@ export function addListing(
     id: makeId('LS'),
     createdAt: new Date().toISOString(),
     title: c.title,
+    ...(c.brand ? { brand: c.brand } : {}),
     sellerAlias: c.sellerAlias,
     city: c.city,
     rightEye: c.rightEye,
@@ -455,13 +538,27 @@ export function createDeal(
   matchTier: string,
   shippingMethod: ShippingMethod = 'optometrist_pickup',
 ): { state: AppState; deal?: ExchangeDeal; error?: string } {
-  const buyer = sanitizeText(buyerAlias, 32).replace(/^@/, '');
+  const buyer = sanitizeText(buyerAlias, 40).replace(/^@/, '');
   if (buyer.length < 2) return { state, error: 'Enter your buyer name/alias (at least 2 characters).' };
+  if (listing.sold) return { state, error: 'This listing is already marked sold.' };
+
+  const duplicate = state.deals.find(
+    (d) =>
+      d.listingId === listing.id &&
+      d.buyerAlias.toLowerCase() === buyer.toLowerCase() &&
+      d.status !== 'cancelled' &&
+      d.status !== 'completed',
+  );
+  if (duplicate) {
+    return { state, error: `Active exchange request ${duplicate.id} already exists for this pair.` };
+  }
+
   const cut = calculatePlatformCut(listing.askingPriceInr);
   const shipCost = SHIPPING_OPTIONS[shippingMethod].costInr;
+  const nowIso = new Date().toISOString();
   const deal: ExchangeDeal = {
     id: makeId('DEAL'),
-    createdAt: new Date().toISOString(),
+    createdAt: nowIso,
     listingId: listing.id,
     listingTitle: listing.title,
     buyerAlias: buyer,
@@ -477,12 +574,19 @@ export function createDeal(
     matchTier,
     status: 'requested',
     checklist: defaultChecklist(),
+    timeline: [
+      {
+        at: nowIso,
+        actor: buyer,
+        note: `Requested via ${SHIPPING_OPTIONS[shippingMethod].label} (no live escrow/payment).`,
+      },
+    ],
     messages: [
       {
         id: makeId('MSG'),
         senderAlias: buyer,
         text: `Requested ${listing.title} via ${SHIPPING_OPTIONS[shippingMethod].label}. Ready to coordinate optometrist verification.`,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
       },
     ],
   };
@@ -513,7 +617,7 @@ export function addDealMessage(
 ): { state: AppState; error?: string } {
   const text = sanitizeText(rawText, 300);
   if (text.length < 2) return { state, error: 'Message must be at least 2 characters.' };
-  const sender = sanitizeText(senderAlias, 32).replace(/^@/, '') || 'user';
+  const sender = sanitizeText(senderAlias, 40).replace(/^@/, '') || 'user';
   const msg: DealMessage = {
     id: makeId('MSG'),
     senderAlias: sender,
@@ -530,12 +634,15 @@ export function addDealMessage(
   };
 }
 
-export function advanceDealStatus(state: AppState, dealId: string): AppState {
+export function advanceDealStatus(state: AppState, dealId: string, actor?: string): AppState {
+  const nowIso = new Date().toISOString();
   const nextDeals = state.deals.map((d) => {
-    if (d.id !== dealId || d.status === 'cancelled' || d.status === 'completed') return d;
+    if (d.id !== dealId || d.status === 'cancelled' || d.status === 'completed' || d.status === 'disputed') return d;
     const idx = DEAL_FLOW.indexOf(d.status);
     const next = idx >= 0 && idx < DEAL_FLOW.length - 1 ? DEAL_FLOW[idx + 1] : d.status;
-    return { ...d, status: next };
+    if (next === d.status) return d;
+    const timeline = [...(d.timeline ?? []), { at: nowIso, actor: actor || 'user', note: `Moved to ${DEAL_LABELS[next]}` }];
+    return { ...d, status: next, timeline };
   });
   const completedIds = new Set(nextDeals.filter((d) => d.status === 'completed').map((d) => d.listingId));
   return {
@@ -545,26 +652,53 @@ export function advanceDealStatus(state: AppState, dealId: string): AppState {
   };
 }
 
-export function cancelDeal(state: AppState, dealId: string): AppState {
+export function cancelDeal(state: AppState, dealId: string, reason = 'Cancelled by participant', actor = 'user'): AppState {
+  const cleanReason = sanitizeText(reason, 160) || 'Cancelled by participant';
+  const nowIso = new Date().toISOString();
   return {
     ...state,
-    deals: state.deals.map((d) => (d.id === dealId && d.status !== 'completed' ? { ...d, status: 'cancelled' } : d)),
+    deals: state.deals.map((d) => {
+      if (d.id !== dealId || d.status === 'completed' || d.status === 'cancelled' || d.status === 'disputed') return d;
+      const timeline = [...(d.timeline ?? []), { at: nowIso, actor, note: `Cancelled: ${cleanReason}` }];
+      return { ...d, status: 'cancelled', cancelReason: cleanReason, timeline };
+    }),
+  };
+}
+
+export function flagDealDispute(state: AppState, dealId: string, reason: string, actor = 'user'): AppState {
+  const cleanReason = sanitizeText(reason, 200) || 'Issue reported — manual resolution required';
+  const nowIso = new Date().toISOString();
+  return {
+    ...state,
+    deals: state.deals.map((d) => {
+      if (
+        d.id !== dealId ||
+        (d.status !== 'optometrist_check' && d.status !== 'confirmed' && d.status !== 'shipped_ready')
+      ) {
+        return d;
+      }
+      const timeline = [...(d.timeline ?? []), { at: nowIso, actor, note: `Disputed (no live escrow/refund): ${cleanReason}` }];
+      return { ...d, status: 'disputed', disputeReason: cleanReason, timeline };
+    }),
   };
 }
 
 export function formatDealReceiptText(deal: ExchangeDeal, listing?: GlassesListing): string {
   const lines = [
     '========================================',
-    '  LENSSWAP INDIA — DEAL RECEIPT (DEMO)',
+    '  LENSSWAP INDIA — EXCHANGE RECORD',
     '========================================',
     `Deal ID        : ${deal.id}`,
     `Created At     : ${deal.createdAt}`,
+    `Mode           : ${deal.isCloud ? 'Cloud Record (no live payment/escrow)' : 'Local Demo Record'}`,
     `Status         : ${DEAL_LABELS[deal.status]}`,
     `Pair           : ${deal.listingTitle} (${deal.listingId})`,
     `Match Tier     : ${deal.matchTier}`,
     `Buyer          : @${deal.buyerAlias}`,
     `Seller         : @${deal.sellerAlias} (${deal.city})`,
   ];
+  if (deal.cancelReason) lines.push(`Cancel Reason  : ${deal.cancelReason}`);
+  if (deal.disputeReason) lines.push(`Dispute Reason : ${deal.disputeReason}`);
   if (listing) {
     lines.push(
       `Right Eye (R)  : SPH ${formatDiopter(listing.rightEye.sph)} | CYL ${formatDiopter(listing.rightEye.cyl)} | AXIS ${listing.rightEye.axis}°`,
@@ -574,11 +708,11 @@ export function formatDealReceiptText(deal: ExchangeDeal, listing?: GlassesListi
   }
   lines.push(
     '----------------------------------------',
-    `Item Price     : ${formatInr(deal.salePriceInr)} (Retail: ${formatInr(deal.retailPriceInr)})`,
-    `Shipping       : ${SHIPPING_OPTIONS[deal.shippingMethod].label} (${formatInr(deal.shippingCostInr)})`,
+    `Gross Price    : ${formatInr(deal.salePriceInr)} (Retail: ${formatInr(deal.retailPriceInr)})`,
+    `Platform Fee   : ${formatInr(deal.platformCutInr)} (10% planned commission)`,
+    `Seller Net     : ${formatInr(deal.sellerPayoutInr)}`,
+    `Shipping Est.  : ${SHIPPING_OPTIONS[deal.shippingMethod].label} (${formatInr(deal.shippingCostInr)})`,
     `Buyer Total    : ${formatInr(deal.totalBuyerPaysInr)}`,
-    `Platform Cut   : ${formatInr(deal.platformCutInr)} (10%)`,
-    `Seller Payout  : ${formatInr(deal.sellerPayoutInr)}`,
     '----------------------------------------',
     'Optometrist Verification Checklist:',
     `  [${deal.checklist.powerChecked ? 'x' : ' '}] Lensometer power checked`,
@@ -586,14 +720,18 @@ export function formatDealReceiptText(deal: ExchangeDeal, listing?: GlassesListi
     `  [${deal.checklist.frameInspected ? 'x' : ' '}] Frame hinges & screws inspected`,
     `  [${deal.checklist.sanitized ? 'x' : ' '}] Frame & nose pads sanitized`,
     '========================================',
-    'NOTE: Local browser demo receipt only. Always verify lenses with a licensed optometrist.',
+    'IMPORTANT: Payments, escrow, and automated refunds are NOT live yet.',
+    'Always verify prescription lenses with a licensed optometrist before daily wear.',
   );
   return lines.join('\n') + '\n';
 }
 
 function csvCell(val: string | number): string {
-  const s = String(val).replace(/"/g, '""');
-  return `"${s}"`;
+  let s = String(val);
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  return `"${s.replace(/"/g, '""')}"`;
 }
 
 export function dealsToCsv(deals: ExchangeDeal[]): string {

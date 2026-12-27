@@ -12,8 +12,10 @@ import {
   Unsubscribe,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
+  getDocs,
   getFirestore,
   onSnapshot,
   query,
@@ -190,6 +192,7 @@ export function subscribeListings(
           isCloud: true,
           createdAt: toIso(x.createdAt),
           title: String(x.title ?? ''),
+          ...(typeof x.brand === 'string' && x.brand.trim() ? { brand: x.brand } : {}),
           sellerAlias: String(x.sellerAlias ?? ''),
           city: String(x.city ?? ''),
           rightEye: x.rightEye,
@@ -199,8 +202,8 @@ export function subscribeListings(
           condition: x.condition,
           frameSize: x.frameSize,
           frameStyle: x.frameStyle,
-          retailPriceInr: Number(x.retailPriceInr ?? 0),
-          askingPriceInr: Number(x.askingPriceInr ?? 0),
+          retailPriceInr: Math.round(Number(x.retailPriceInr ?? 0)),
+          askingPriceInr: Math.round(Number(x.askingPriceInr ?? 0)),
           photoDataUrl: typeof x.photoDataUrl === 'string' ? x.photoDataUrl : null,
           notes: String(x.notes ?? ''),
           sold: Boolean(x.sold),
@@ -227,10 +230,14 @@ export async function saveListingCloud(listing: GlassesListing, isNew: boolean):
   const photo =
     listing.photoDataUrl && listing.photoDataUrl.length <= 600_000 ? listing.photoDataUrl : null;
   const now = serverTimestamp();
+  const retailInt = Math.round(listing.retailPriceInr);
+  const askingInt = Math.round(listing.askingPriceInr);
+  const brandClean = (listing.brand ?? '').trim().slice(0, 40);
   const payload = {
     id: listing.id,
     ownerId: listing.ownerId ?? user.uid,
     title: listing.title.slice(0, 80),
+    ...(brandClean ? { brand: brandClean } : {}),
     sellerAlias: listing.sellerAlias.slice(0, 40),
     city: listing.city.slice(0, 50),
     rightEye: listing.rightEye,
@@ -240,8 +247,8 @@ export async function saveListingCloud(listing: GlassesListing, isNew: boolean):
     condition: listing.condition,
     frameSize: listing.frameSize,
     frameStyle: listing.frameStyle,
-    retailPriceInr: listing.retailPriceInr,
-    askingPriceInr: listing.askingPriceInr,
+    retailPriceInr: retailInt,
+    askingPriceInr: askingInt,
     photoDataUrl: photo,
     notes: listing.notes.slice(0, 240),
     sold: listing.sold,
@@ -253,6 +260,7 @@ export async function saveListingCloud(listing: GlassesListing, isNew: boolean):
     } else {
       await updateDoc(ref, {
         title: payload.title,
+        brand: brandClean ? brandClean : deleteField(),
         sellerAlias: payload.sellerAlias,
         city: payload.city,
         rightEye: payload.rightEye,
@@ -333,7 +341,7 @@ export async function saveAlertCloud(alert: BuyerAlert): Promise<void> {
       leftEye: alert.leftEye,
       pdMm: alert.pdMm,
       preferredSize: alert.preferredSize,
-      maxBudgetInr: alert.maxBudgetInr,
+      maxBudgetInr: Math.round(alert.maxBudgetInr),
       createdAt: now,
       updatedAt: now,
     });
@@ -379,6 +387,8 @@ export function subscribeDeals(
       matchTier: String(x.matchTier ?? 'Frame Reuse'),
       status: x.status as DealStatus,
       checklist: x.checklist as OptometristChecklist,
+      ...(typeof x.cancelReason === 'string' && x.cancelReason.trim() ? { cancelReason: x.cancelReason } : {}),
+      ...(typeof x.disputeReason === 'string' && x.disputeReason.trim() ? { disputeReason: x.disputeReason } : {}),
       messages: [],
       isCloud: true,
     };
@@ -411,6 +421,10 @@ export function subscribeDeals(
   };
 }
 
+export function makeCloudDealId(listingId: string, buyerUid: string): string {
+  return `DEAL-${listingId}-${buyerUid}`;
+}
+
 export async function createDealCloud(deal: ExchangeDeal): Promise<void> {
   const user = auth.currentUser;
   if (!user) throw new Error('Sign in required to create a cloud deal.');
@@ -427,13 +441,13 @@ export async function createDealCloud(deal: ExchangeDeal): Promise<void> {
       buyerAlias: deal.buyerAlias.slice(0, 40),
       sellerAlias: deal.sellerAlias.slice(0, 40),
       city: deal.city.slice(0, 50),
-      salePriceInr: deal.salePriceInr,
-      retailPriceInr: deal.retailPriceInr,
+      salePriceInr: Math.round(deal.salePriceInr),
+      retailPriceInr: Math.round(deal.retailPriceInr),
       shippingMethod: deal.shippingMethod,
-      shippingCostInr: deal.shippingCostInr,
-      totalBuyerPaysInr: deal.totalBuyerPaysInr,
-      platformCutInr: deal.platformCutInr,
-      sellerPayoutInr: deal.sellerPayoutInr,
+      shippingCostInr: Math.round(deal.shippingCostInr),
+      totalBuyerPaysInr: Math.round(deal.totalBuyerPaysInr),
+      platformCutInr: Math.round(deal.platformCutInr),
+      sellerPayoutInr: Math.round(deal.sellerPayoutInr),
       matchTier: deal.matchTier,
       status: 'requested',
       checklist: deal.checklist,
@@ -447,14 +461,21 @@ export async function createDealCloud(deal: ExchangeDeal): Promise<void> {
 
 export async function updateDealCloud(
   dealId: string,
-  patch: { status?: DealStatus; checklist?: OptometristChecklist },
+  patch: {
+    status?: DealStatus;
+    checklist?: OptometristChecklist;
+    cancelReason?: string;
+    disputeReason?: string;
+  },
 ): Promise<void> {
   const path = `deals/${dealId}`;
+  const cleaned: Record<string, unknown> = { updatedAt: serverTimestamp() };
+  if (patch.status !== undefined) cleaned.status = patch.status;
+  if (patch.checklist !== undefined) cleaned.checklist = patch.checklist;
+  if (patch.cancelReason) cleaned.cancelReason = patch.cancelReason.trim().slice(0, 160);
+  if (patch.disputeReason) cleaned.disputeReason = patch.disputeReason.trim().slice(0, 200);
   try {
-    await updateDoc(doc(db, 'deals', dealId), {
-      ...patch,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(doc(db, 'deals', dealId), cleaned);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -526,7 +547,7 @@ export function subscribeWishlist(
         return;
       }
       const x = snap.data();
-      const ids = Array.isArray(x.listingIds) ? x.listingIds.map(String).slice(0, 100) : [];
+      const ids = Array.isArray(x.listingIds) ? x.listingIds.map(String).filter(Boolean).slice(0, 100) : [];
       onData(ids);
     },
     (err) => {
@@ -541,7 +562,7 @@ export function subscribeWishlist(
 
 export async function saveWishlistCloud(uid: string, listingIds: string[]): Promise<void> {
   const path = `wishlists/${uid}`;
-  const unique = Array.from(new Set(listingIds)).slice(0, 100);
+  const unique = Array.from(new Set(listingIds.map((x) => x.trim()).filter((x) => x.length > 0 && x.length <= 64))).slice(0, 100);
   try {
     await setDoc(doc(db, 'wishlists', uid), {
       uid,
@@ -550,5 +571,28 @@ export async function saveWishlistCloud(uid: string, listingIds: string[]): Prom
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteMyCloudData(uid: string): Promise<{ deletedCount: number }> {
+  let deletedCount = 0;
+  try {
+    const alertSnap = await getDocs(query(collection(db, 'alerts'), where('ownerId', '==', uid)));
+    for (const d of alertSnap.docs) {
+      await deleteDoc(doc(db, 'alerts', d.id));
+      deletedCount += 1;
+    }
+    const listSnap = await getDocs(query(collection(db, 'listings'), where('ownerId', '==', uid)));
+    for (const d of listSnap.docs) {
+      await deleteDoc(doc(db, 'listings', d.id));
+      deletedCount += 1;
+    }
+    await deleteDoc(doc(db, 'wishlists', uid));
+    deletedCount += 1;
+    await deleteDoc(doc(db, 'users', uid));
+    deletedCount += 1;
+    return { deletedCount };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}`);
   }
 }

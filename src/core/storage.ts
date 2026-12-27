@@ -48,11 +48,33 @@ export function validateImportedState(raw: unknown): AppState | null {
       const shipCost = shipMethod === 'insured_courier' ? 99 : 0;
       const rawChecklist = (item.checklist ?? {}) as Record<string, unknown>;
       const rawMsgs = Array.isArray(item.messages) ? item.messages : [];
+      const rawTimeline = Array.isArray(item.timeline) ? item.timeline : [];
+      const cancelReason =
+        typeof item.cancelReason === 'string' && item.cancelReason.trim()
+          ? sanitizeText(item.cancelReason, 160)
+          : undefined;
+      const disputeReason =
+        typeof item.disputeReason === 'string' && item.disputeReason.trim()
+          ? sanitizeText(item.disputeReason, 200)
+          : undefined;
       return {
         ...item,
         shippingMethod: shipMethod,
         shippingCostInr: shipCost,
         totalBuyerPaysInr: Number(item.totalBuyerPaysInr) || salePrice + shipCost,
+        ...(cancelReason ? { cancelReason } : {}),
+        ...(disputeReason ? { disputeReason } : {}),
+        timeline: rawTimeline
+          .slice(-40)
+          .filter((e) => e && typeof e === 'object')
+          .map((e) => {
+            const ev = e as Record<string, unknown>;
+            return {
+              at: sanitizeText(String(ev.at ?? new Date().toISOString()), 40),
+              actor: sanitizeText(String(ev.actor ?? 'user'), 40),
+              note: sanitizeText(String(ev.note ?? ''), 200),
+            };
+          }),
         checklist: {
           ...defaultChecklist(),
           powerChecked: Boolean(rawChecklist.powerChecked),
@@ -67,7 +89,7 @@ export function validateImportedState(raw: unknown): AppState | null {
             const msg = m as Record<string, unknown>;
             return {
               id: sanitizeText(String(msg.id ?? 'MSG'), 32),
-              senderAlias: sanitizeText(String(msg.senderAlias ?? 'user'), 32),
+              senderAlias: sanitizeText(String(msg.senderAlias ?? 'user'), 40),
               text: sanitizeText(String(msg.text ?? ''), 300),
               createdAt: sanitizeText(String(msg.createdAt ?? new Date().toISOString()), 40),
             };
@@ -121,6 +143,26 @@ export function resetStorage(): AppState {
   const fresh = createDefaultState();
   saveState(fresh);
   return fresh;
+}
+
+export function clearLocalData(): AppState {
+  try {
+    window.localStorage.removeItem(STORAGE_KEY_V2);
+    window.localStorage.removeItem(STORAGE_KEY_V1);
+  } catch {
+    // Ignore storage removal errors
+  }
+  const empty: AppState = {
+    version: 2,
+    theme: 'dark',
+    activeHandle: 'member',
+    wishlistIds: [],
+    listings: [],
+    alerts: [],
+    deals: [],
+  };
+  saveState(empty);
+  return empty;
 }
 
 export function serializeState(state: AppState): string {

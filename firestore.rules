@@ -1,19 +1,19 @@
 rules_version = '2';
 
 // Assumed Data Model:
-// - /users/{userId}: { uid: string (immutable, == userId), displayName: string (1..80), handle: string (2..40), createdAt: timestamp (immutable, == request.time on create), updatedAt: timestamp (== request.time) } (NO PII / NO email)
-// - /listings/{listingId}: { id, ownerId (immutable), title (1..80), sellerAlias (1..40), city (1..50), rightEye: map{sph,cyl,axis}, leftEye: map{sph,cyl,axis}, pdMm: number|null, addPower: number|null, condition, frameSize, frameStyle, retailPriceInr: int, askingPriceInr: int, photoDataUrl: string|null (<= 600000), notes (<= 240), sold: bool, createdAt: timestamp (immutable), updatedAt: timestamp }
-// - /alerts/{alertId}: { id, ownerId (immutable), label (1..60), rightEye, leftEye, pdMm: number|null, preferredSize, maxBudgetInr: int, createdAt: timestamp (immutable), updatedAt: timestamp }
-// - /deals/{dealId}: { id, listingId, listingTitle, buyerId (immutable), sellerId (immutable), buyerAlias, sellerAlias, city, salePriceInr: int, retailPriceInr: int, shippingMethod, shippingCostInr: int, totalBuyerPaysInr: int, platformCutInr: int (exact rounded 10%), sellerPayoutInr: int, matchTier, status, checklist: map{powerChecked,pdAligned,frameInspected,sanitized}, createdAt: timestamp (immutable), updatedAt: timestamp }
-// - /deals/{dealId}/messages/{messageId}: { id, senderId (immutable), senderAlias (verified against parent deal), text (1..300), createdAt: timestamp (immutable, == request.time) }
-// - /wishlists/{userId}: { uid (immutable, == userId), listingIds: list<string> (<= 100, unique, joined <= 6400 chars), updatedAt: timestamp (== request.time) }
+// - /users/{userId}: { uid (immutable, == userId), displayName (1..80), handle (2..40), createdAt (timestamp == request.time), updatedAt (timestamp == request.time) } (NO PII / NO email)
+// - /listings/{listingId}: { id, ownerId (immutable), title (1..80), brand? (1..40), sellerAlias (1..40), city (1..50), rightEye, leftEye, pdMm: number|null, addPower: number|null, condition, frameSize, frameStyle, retailPriceInr: int, askingPriceInr: int, photoDataUrl: string|null (<= 600000), notes (<= 240), sold: bool, createdAt, updatedAt }
+// - /alerts/{alertId}: { id, ownerId (immutable), label (1..60), rightEye, leftEye, pdMm: number|null, preferredSize, maxBudgetInr: int, createdAt, updatedAt }
+// - /deals/{dealId}: { id, listingId, listingTitle, buyerId (immutable), sellerId (immutable), buyerAlias, sellerAlias, city, salePriceInr: int, retailPriceInr: int, shippingMethod, shippingCostInr: int, totalBuyerPaysInr: int, platformCutInr: int (exact rounded 10%), sellerPayoutInr: int, matchTier, status, checklist, cancelReason? (1..160), disputeReason? (1..200), createdAt, updatedAt }
+// - /deals/{dealId}/messages/{messageId}: { id, senderId (immutable), senderAlias (verified against deal), text (1..300), createdAt (timestamp == request.time) }
+// - /wishlists/{userId}: { uid (immutable, == userId), listingIds: list<string> (<= 100, unique, joined <= 6400 chars), updatedAt }
 //
 // Access Matrix:
-// - /users/{userId}: get: owner only; list: denied (prevents user enumeration); create/update/delete: owner only
+// - /users/{userId}: get: owner only; list: denied; create/update/delete: owner only
 // - /listings/{listingId}: get/list: signed-in users; create: signed-in (ownerId == auth.uid, sold == false); update/delete: ownerId only
 // - /alerts/{alertId}: get/list/create/update/delete: ownerId only
-// - /deals/{dealId}: get/list: buyerId or sellerId; create: signed-in buyer (listing exists, sold==false, title/city/sellerAlias/prices match, checklist all false, status=='requested'); update: role-split transitions on active deals only (seller: requested->optometrist_check->confirmed->shipped_ready & checklist; buyer: shipped_ready->completed; cancel before shipped_ready by either party); delete: denied
-// - /deals/{dealId}/messages/{messageId}: get/list/create: deal participant (senderId == auth.uid, senderAlias matches participant role); update/delete: denied
+// - /deals/{dealId}: get/list: buyerId or sellerId; create: signed-in buyer (deterministic id DEAL-<listingId>-<auth.uid>, listing exists, sold==false, title/city/sellerAlias/prices match, Frame Only => Frame Reuse, checklist all false, status=='requested'); update: role-split transitions on active deals only (seller: requested->optometrist_check->confirmed->shipped_ready & checklist; buyer: shipped_ready->completed; cancel w/ mandatory reason before shipped_ready by either party, seller on shipped_ready; dispute w/ mandatory reason on active deal by either party); delete: denied
+// - /deals/{dealId}/messages/{messageId}: get/list: deal participant; create: deal participant on active/disputed deal only (senderId == auth.uid, senderAlias verified); update/delete: denied
 // - /wishlists/{userId}: get/create/update/delete: owner only; list: denied
 
 service cloud.firestore {
@@ -42,7 +42,7 @@ service cloud.firestore {
       return val is string
         && val.size() >= 1
         && val.size() <= maxLen
-        && val.matches('.*\\S.*');
+        && val.matches('[\\s\\S]*\\S[\\s\\S]*');
     }
 
     function isValidEyePower(eye) {
@@ -88,7 +88,7 @@ service cloud.firestore {
           'notes', 'sold', 'createdAt', 'updatedAt'
         ])
         && hasOnlyAllowedFields(data, [
-          'id', 'ownerId', 'title', 'sellerAlias', 'city',
+          'id', 'ownerId', 'title', 'brand', 'sellerAlias', 'city',
           'rightEye', 'leftEye', 'pdMm', 'addPower',
           'condition', 'frameSize', 'frameStyle',
           'retailPriceInr', 'askingPriceInr', 'photoDataUrl',
@@ -97,6 +97,7 @@ service cloud.firestore {
         && isNonBlank(data.id, 64)
         && isNonBlank(data.ownerId, 128)
         && isNonBlank(data.title, 80)
+        && (!('brand' in data) || isNonBlank(data.brand, 40))
         && isNonBlank(data.sellerAlias, 40)
         && isNonBlank(data.city, 50)
         && isValidEyePower(data.rightEye)
@@ -172,9 +173,10 @@ service cloud.firestore {
           'buyerAlias', 'sellerAlias', 'city',
           'salePriceInr', 'retailPriceInr', 'shippingMethod', 'shippingCostInr',
           'totalBuyerPaysInr', 'platformCutInr', 'sellerPayoutInr',
-          'matchTier', 'status', 'checklist', 'createdAt', 'updatedAt'
+          'matchTier', 'status', 'checklist', 'cancelReason', 'disputeReason',
+          'createdAt', 'updatedAt'
         ])
-        && isNonBlank(data.id, 64)
+        && isNonBlank(data.id, 200)
         && isNonBlank(data.listingId, 64)
         && isNonBlank(data.listingTitle, 80)
         && isNonBlank(data.buyerId, 128)
@@ -193,7 +195,9 @@ service cloud.firestore {
         && data.sellerPayoutInr is int && data.sellerPayoutInr >= 0 && data.sellerPayoutInr <= data.salePriceInr
         && data.platformCutInr + data.sellerPayoutInr == data.salePriceInr
         && data.matchTier in ['Exact Match', 'Close Fit', 'Frame Reuse']
-        && data.status in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready', 'completed', 'cancelled']
+        && data.status in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready', 'completed', 'cancelled', 'disputed']
+        && (!('cancelReason' in data) || isNonBlank(data.cancelReason, 160))
+        && (!('disputeReason' in data) || isNonBlank(data.disputeReason, 200))
         && isValidChecklist(data.checklist)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -209,7 +213,7 @@ service cloud.firestore {
         && get(listingPath).data.city == data.city
         && get(listingPath).data.askingPriceInr == data.salePriceInr
         && get(listingPath).data.retailPriceInr == data.retailPriceInr
-        && (data.matchTier != 'Exact Match' || get(listingPath).data.condition != 'Frame Only');
+        && (get(listingPath).data.condition != 'Frame Only' || data.matchTier == 'Frame Reuse');
     }
 
     function isDealParticipant(dealId) {
@@ -218,6 +222,11 @@ service cloud.firestore {
         && exists(dealPath)
         && (get(dealPath).data.buyerId == request.auth.uid
           || get(dealPath).data.sellerId == request.auth.uid);
+    }
+
+    function isDealOpenForMessages(dealId) {
+      let dealPath = /databases/$(database)/documents/deals/$(dealId);
+      return get(dealPath).data.status in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready', 'disputed'];
     }
 
     function isMessageAliasValid(dealId, data) {
@@ -237,6 +246,7 @@ service cloud.firestore {
     }
 
     function isValidWishlist(data) {
+      // join('') implicitly rejects non-string elements (fail-closed) and bounds total serialized ID bytes.
       return hasRequiredFields(data, ['uid', 'listingIds', 'updatedAt'])
         && hasOnlyAllowedFields(data, ['uid', 'listingIds', 'updatedAt'])
         && isNonBlank(data.uid, 128)
@@ -252,29 +262,32 @@ service cloud.firestore {
       let isBuyer = prevData.buyerId == request.auth.uid;
       let prev = prevData.status;
       let next = nextData.status;
-      let active = prev in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready'];
       let changedKeys = nextData.diff(prevData).affectedKeys();
-      let checklistUnchanged = !changedKeys.hasAny(['checklist']);
 
-      let sellerChecklistEdit = isSeller
-        && prev in ['requested', 'optometrist_check', 'confirmed']
-        && next == prev
-        && changedKeys.hasOnly(['checklist', 'updatedAt']);
-
-      let sellerAdvance = isSeller && checklistUnchanged
-        && ((prev == 'requested' && next == 'optometrist_check')
-          || (prev == 'optometrist_check' && next == 'confirmed')
-          || (prev == 'confirmed' && next == 'shipped_ready'));
-
-      let buyerComplete = isBuyer && checklistUnchanged
-        && prev == 'shipped_ready' && next == 'completed';
-
-      let validCancel = checklistUnchanged
-        && next == 'cancelled'
-        && ((prev in ['requested', 'optometrist_check', 'confirmed'] && (isBuyer || isSeller))
-          || (prev == 'shipped_ready' && isSeller));
-
-      return active && (sellerChecklistEdit || sellerAdvance || buyerComplete || validCancel);
+      return prev in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready']
+        && ((isSeller
+            && prev in ['requested', 'optometrist_check', 'confirmed']
+            && next == prev
+            && changedKeys.hasOnly(['checklist', 'updatedAt'])
+            && changedKeys.hasAny(['checklist']))
+          || (isSeller
+            && changedKeys.hasOnly(['status', 'updatedAt'])
+            && ((prev == 'requested' && next == 'optometrist_check')
+              || (prev == 'optometrist_check' && next == 'confirmed')
+              || (prev == 'confirmed' && next == 'shipped_ready')))
+          || (isBuyer
+            && changedKeys.hasOnly(['status', 'updatedAt'])
+            && prev == 'shipped_ready' && next == 'completed')
+          || (changedKeys.hasOnly(['status', 'cancelReason', 'updatedAt'])
+            && next == 'cancelled'
+            && 'cancelReason' in nextData
+            && ((prev in ['requested', 'optometrist_check', 'confirmed'] && (isBuyer || isSeller))
+              || (prev == 'shipped_ready' && isSeller)))
+          || (changedKeys.hasOnly(['status', 'disputeReason', 'updatedAt'])
+            && next == 'disputed'
+            && 'disputeReason' in nextData
+            && prev in ['optometrist_check', 'confirmed', 'shipped_ready']
+            && (isBuyer || isSeller)));
     }
 
     match /users/{userId} {
@@ -334,25 +347,29 @@ service cloud.firestore {
           || resource.data.sellerId == request.auth.uid);
       allow create: if isAuthenticated()
         && request.resource.data.id == dealId
+        && dealId == ('DEAL-' + request.resource.data.listingId + '-' + request.auth.uid)
         && request.resource.data.buyerId == request.auth.uid
         && request.resource.data.status == 'requested'
-        && isEmptyChecklist(request.resource.data.checklist)
+        && !('cancelReason' in request.resource.data)
+        && !('disputeReason' in request.resource.data)
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time
         && isValidDeal(request.resource.data)
+        && isEmptyChecklist(request.resource.data.checklist)
         && listingMatchesDeal(request.resource.data);
       allow update: if isAuthenticated()
         && (resource.data.buyerId == request.auth.uid
           || resource.data.sellerId == request.auth.uid)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'checklist', 'updatedAt'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'checklist', 'cancelReason', 'disputeReason', 'updatedAt'])
         && request.resource.data.updatedAt == request.time
-        && isAuthorizedDealUpdate(resource.data, request.resource.data)
-        && isValidDeal(request.resource.data);
+        && isValidDeal(request.resource.data)
+        && isAuthorizedDealUpdate(resource.data, request.resource.data);
       allow delete: if false;
 
       match /messages/{messageId} {
         allow get, list: if isDealParticipant(dealId);
         allow create: if isDealParticipant(dealId)
+          && isDealOpenForMessages(dealId)
           && request.resource.data.id == messageId
           && request.resource.data.senderId == request.auth.uid
           && isMessageAliasValid(dealId, request.resource.data)

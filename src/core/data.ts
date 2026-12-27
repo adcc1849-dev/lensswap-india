@@ -17,10 +17,58 @@ export const SHIPPING_OPTIONS: Record<ShippingMethod, { label: string; costInr: 
   },
 };
 
+export type MatchTolerance = 'strict' | 'standard' | 'flexible';
+
+export const TOLERANCE_PRESETS: Record<
+  MatchTolerance,
+  { label: string; maxSph: number; maxCyl: number; maxAxis: number; maxPd: number; detail: string }
+> = {
+  strict: {
+    label: 'Strict',
+    maxSph: 0,
+    maxCyl: 0.25,
+    maxAxis: 5,
+    maxPd: 1.0,
+    detail: 'Exact SPH, ±0.25 CYL, ±5° AXIS, ±1.0mm PD (closest optical tolerance).',
+  },
+  standard: {
+    label: 'Standard',
+    maxSph: 0.25,
+    maxCyl: 0.25,
+    maxAxis: 10,
+    maxPd: 1.5,
+    detail: '±0.25 SPH/CYL, ±10° AXIS, ±1.5mm PD — still requires optometrist confirmation.',
+  },
+  flexible: {
+    label: 'Flexible',
+    maxSph: 0.5,
+    maxCyl: 0.5,
+    maxAxis: 15,
+    maxPd: 2.5,
+    detail: '±0.50 SPH/CYL, ±15° AXIS, ±2.5mm PD — wider search; strongly consider lens replacement.',
+  },
+};
+
+export const CANCEL_REASONS = [
+  'Changed my mind before verification',
+  'Power mismatch found at optometrist check',
+  'Frame fit or condition did not match listing',
+  'Could not agree on pickup/shipping timing',
+  'Listing no longer available',
+] as const;
+
+export const DISPUTE_REASONS = [
+  'Prescription power differs significantly from listing',
+  'Undisclosed scratches, cracks, or hinge damage',
+  'Item not received or wrong pair sent',
+  'Pricing or handover disagreement',
+] as const;
+
 export interface GlassesListing {
   id: string;
   createdAt: string;
   title: string;
+  brand?: string;
   sellerAlias: string;
   city: string;
   rightEye: EyePower;
@@ -101,60 +149,61 @@ export const RX_GLOSSARY: RxGlossaryEntry[] = [
   },
 ];
 
+// Non-affiliated illustrative verification guidance per city (no partner clinics onboarded yet).
 export const OPTOMETRIST_PARTNERS: OptometristPartner[] = [
   {
-    id: 'opt-blr-1',
-    name: 'Indiranagar Optical Care (Sample)',
+    id: 'guide-blr',
+    name: 'Any Licensed Optometrist (Illustrative Guide)',
     city: 'Bengaluru',
-    area: '100 Feet Road, Indiranagar',
+    area: 'No partner clinics onboarded yet — visit any local optical shop with a lensometer',
     feeInr: 150,
     services: ['Lensometer Power Check', 'PD Measurement', 'Ultrasonic Cleaning', 'Frame Adjustment'],
-    hours: '10:30 AM – 8:30 PM',
+    hours: 'Typical: 10:30 AM – 8:30 PM',
   },
   {
-    id: 'opt-pune-1',
-    name: 'Deccan Vision Lab (Sample)',
+    id: 'guide-pune',
+    name: 'Any Licensed Optometrist (Illustrative Guide)',
     city: 'Pune',
-    area: 'FC Road, Shivajinagar',
+    area: 'No partner clinics onboarded yet — ask for a printed lensometer reading',
     feeInr: 120,
     services: ['Lensometer Power Check', 'New Lens Fitting', 'Nose Pad Replacement'],
-    hours: '11:00 AM – 8:00 PM',
+    hours: 'Typical: 11:00 AM – 8:00 PM',
   },
   {
-    id: 'opt-del-1',
-    name: 'SouthEx Eye Studio (Sample)',
+    id: 'guide-del',
+    name: 'Any Licensed Optometrist (Illustrative Guide)',
     city: 'New Delhi',
-    area: 'South Extension Part II',
+    area: 'No partner clinics onboarded yet — verify R/L power & axis before payment',
     feeInr: 200,
     services: ['Lensometer Power Check', 'PD Measurement', 'Hinge Tightening', 'New Lens Fitting'],
-    hours: '10:00 AM – 8:30 PM',
+    hours: 'Typical: 10:00 AM – 8:30 PM',
   },
   {
-    id: 'opt-hyd-1',
-    name: 'Banjara ClearSight Clinic (Sample)',
+    id: 'guide-hyd',
+    name: 'Any Licensed Optometrist (Illustrative Guide)',
     city: 'Hyderabad',
-    area: 'Road No. 12, Banjara Hills',
+    area: 'No partner clinics onboarded yet — confirm PD & frame temple fit in person',
     feeInr: 150,
     services: ['Lensometer Power Check', 'Ultrasonic Cleaning', 'Frame Adjustment'],
-    hours: '10:30 AM – 8:00 PM',
+    hours: 'Typical: 10:30 AM – 8:00 PM',
   },
   {
-    id: 'opt-mum-1',
-    name: 'Bandra Lens & Frame Co. (Sample)',
+    id: 'guide-mum',
+    name: 'Any Licensed Optometrist (Illustrative Guide)',
     city: 'Mumbai',
-    area: 'Linking Road, Bandra West',
+    area: 'No partner clinics onboarded yet — compare lenses against your written Rx',
     feeInr: 200,
     services: ['Lensometer Power Check', 'PD Measurement', 'New Lens Fitting', 'Sanitization'],
-    hours: '11:00 AM – 9:00 PM',
+    hours: 'Typical: 11:00 AM – 9:00 PM',
   },
   {
-    id: 'opt-jpr-1',
-    name: 'Malviya Nagar Opticians (Sample)',
+    id: 'guide-jpr',
+    name: 'Any Licensed Optometrist (Illustrative Guide)',
     city: 'Jaipur',
-    area: 'Calgiri Marg, Malviya Nagar',
+    area: 'No partner clinics onboarded yet — check hinges, coatings & sanitization',
     feeInr: 100,
     services: ['Lensometer Power Check', 'Ultrasonic Cleaning', 'Nose Pad Replacement'],
-    hours: '10:30 AM – 8:00 PM',
+    hours: 'Typical: 10:30 AM – 8:00 PM',
   },
 ];
 
