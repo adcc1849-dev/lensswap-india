@@ -31,8 +31,14 @@ export function validateImportedState(raw: unknown): AppState | null {
     })
     .map((l) => {
       const item = l as Record<string, unknown>;
+      const brandRaw = typeof item.brand === 'string' ? sanitizeText(item.brand, 40) : '';
       return {
         ...item,
+        id: sanitizeText(String(item.id ?? ''), 64) || 'LS-IMPORT',
+        title: sanitizeText(String(item.title ?? ''), 80) || 'Imported Frame',
+        ...(brandRaw ? { brand: brandRaw } : { brand: undefined }),
+        city: sanitizeText(String(item.city ?? ''), 50) || 'India',
+        sellerAlias: sanitizeText(String(item.sellerAlias ?? ''), 40).replace(/^@/, '') || 'member',
         notes: sanitizeText(String(item.notes ?? ''), 240),
         sold: Boolean(item.sold),
       };

@@ -4,6 +4,7 @@ import {
   User,
   getAuth,
   onAuthStateChanged,
+  reauthenticateWithPopup,
   signInWithPopup,
   signOut,
 } from 'firebase/auth';
@@ -23,10 +24,18 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import { BuyerAlert, GlassesListing } from './core/data';
-import { DealMessage, DealStatus, ExchangeDeal, OptometristChecklist } from './core/state';
+import { BuyerAlert, GlassesListing, derivePublicRxSummary } from './core/data';
+import {
+  DEAL_LABELS,
+  DealMessage,
+  DealStatus,
+  DealTimelineEvent,
+  ExchangeDeal,
+  OptometristChecklist,
+} from './core/state';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -89,6 +98,13 @@ export function normalizeHandle(raw: string): string {
   return cleaned.length >= 2 ? cleaned : 'lensswap_user';
 }
 
+function makeEventId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `EVT-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
+  }
+  return `EVT-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+}
+
 export interface SignInResult {
   user: User | null;
   error?: string;
@@ -125,6 +141,16 @@ export async function signInWithGoogle(): Promise<SignInResult> {
       standaloneUrl: popupFallback ? standaloneUrl.toString() : undefined,
     };
   }
+}
+
+export async function ensureRecentAuth(user: User, maxAgeMs = 5 * 60 * 1000): Promise<void> {
+  const lastSignInRaw = user.metadata?.lastSignInTime;
+  const lastSignInMs = lastSignInRaw ? Date.parse(lastSignInRaw) : NaN;
+  if (Number.isFinite(lastSignInMs) && Date.now() - lastSignInMs <= maxAgeMs) {
+    return;
+  }
+  const provider = new GoogleAuthProvider();
+  await reauthenticateWithPopup(user, provider);
 }
 
 export async function signOutUser(): Promise<void> {
@@ -177,6 +203,47 @@ export async function ensureUserProfile(user: User, preferredHandle?: string): P
   }
 }
 
+export interface PrivateRxData {
+  rightEye: GlassesListing['rightEye'];
+  leftEye: GlassesListing['leftEye'];
+  pdMm: number | null;
+  addPower: number | null;
+}
+
+export async function fetchListingPrivateRx(listingId: string): Promise<PrivateRxData | null> {
+  const ref = doc(db, 'listings', listingId, 'private', 'rx');
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const x = snap.data();
+    return {
+      rightEye: x.rightEye,
+      leftEye: x.leftEye,
+      pdMm: typeof x.pdMm === 'number' ? x.pdMm : null,
+      addPower: typeof x.addPower === 'number' ? x.addPower : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchDealRxSnapshot(dealId: string): Promise<PrivateRxData | null> {
+  const ref = doc(db, 'deals', dealId, 'private', 'rxSnapshot');
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const x = snap.data();
+    return {
+      rightEye: x.rightEye,
+      leftEye: x.leftEye,
+      pdMm: typeof x.pdMm === 'number' ? x.pdMm : null,
+      addPower: typeof x.addPower === 'number' ? x.addPower : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function subscribeListings(
   onData: (listings: GlassesListing[]) => void,
   onError: (msg: string) => void,
@@ -190,15 +257,21 @@ export function subscribeListings(
           id: String(x.id ?? d.id),
           ownerId: typeof x.ownerId === 'string' ? x.ownerId : undefined,
           isCloud: true,
+          rxLocked: x.condition !== 'Frame Only',
+          rxCategory: x.rxCategory,
+          rxStrengthBand: x.rxStrengthBand,
+          hasAstigmatism: Boolean(x.hasAstigmatism),
+          hasAdd: Boolean(x.hasAdd),
           createdAt: toIso(x.createdAt),
           title: String(x.title ?? ''),
           ...(typeof x.brand === 'string' && x.brand.trim() ? { brand: x.brand } : {}),
           sellerAlias: String(x.sellerAlias ?? ''),
           city: String(x.city ?? ''),
-          rightEye: x.rightEye,
-          leftEye: x.leftEye,
-          pdMm: typeof x.pdMm === 'number' ? x.pdMm : null,
-          addPower: typeof x.addPower === 'number' ? x.addPower : null,
+          // Public listing docs never store exact Rx; placeholders are ignored while rxLocked is true.
+          rightEye: { sph: 0, cyl: 0, axis: 0 },
+          leftEye: { sph: 0, cyl: 0, axis: 0 },
+          pdMm: null,
+          addPower: null,
           condition: x.condition,
           frameSize: x.frameSize,
           frameStyle: x.frameStyle,
@@ -226,27 +299,35 @@ export async function saveListingCloud(listing: GlassesListing, isNew: boolean):
   const user = auth.currentUser;
   if (!user) throw new Error('Sign in required to save a cloud listing.');
   const path = `listings/${listing.id}`;
-  const ref = doc(db, 'listings', listing.id);
+  const publicRef = doc(db, 'listings', listing.id);
+  const rxRef = doc(db, 'listings', listing.id, 'private', 'rx');
   const photo =
     listing.photoDataUrl && listing.photoDataUrl.length <= 600_000 ? listing.photoDataUrl : null;
   const now = serverTimestamp();
   const retailInt = Math.round(listing.retailPriceInr);
   const askingInt = Math.round(listing.askingPriceInr);
   const brandClean = (listing.brand ?? '').trim().slice(0, 40);
-  const payload = {
+  const summary = derivePublicRxSummary({
+    condition: listing.condition,
+    rightEye: listing.rightEye,
+    leftEye: listing.leftEye,
+    addPower: listing.addPower,
+  });
+
+  const publicPayload = {
     id: listing.id,
     ownerId: listing.ownerId ?? user.uid,
     title: listing.title.slice(0, 80),
     ...(brandClean ? { brand: brandClean } : {}),
     sellerAlias: listing.sellerAlias.slice(0, 40),
     city: listing.city.slice(0, 50),
-    rightEye: listing.rightEye,
-    leftEye: listing.leftEye,
-    pdMm: listing.pdMm,
-    addPower: listing.addPower,
     condition: listing.condition,
     frameSize: listing.frameSize,
     frameStyle: listing.frameStyle,
+    rxCategory: summary.rxCategory,
+    rxStrengthBand: summary.rxStrengthBand,
+    hasAstigmatism: summary.hasAstigmatism,
+    hasAdd: summary.hasAdd,
     retailPriceInr: retailInt,
     askingPriceInr: askingInt,
     photoDataUrl: photo,
@@ -254,39 +335,85 @@ export async function saveListingCloud(listing: GlassesListing, isNew: boolean):
     sold: listing.sold,
     updatedAt: now,
   };
+
+  const rxPayload = {
+    listingId: listing.id,
+    ownerId: listing.ownerId ?? user.uid,
+    rightEye: {
+      sph: listing.rightEye.sph,
+      cyl: listing.rightEye.cyl,
+      axis: Math.round(listing.rightEye.axis),
+    },
+    leftEye: {
+      sph: listing.leftEye.sph,
+      cyl: listing.leftEye.cyl,
+      axis: Math.round(listing.leftEye.axis),
+    },
+    pdMm: listing.pdMm,
+    addPower: listing.addPower,
+    updatedAt: now,
+  };
+
   try {
+    const batch = writeBatch(db);
     if (isNew) {
-      await setDoc(ref, { ...payload, sold: false, createdAt: now });
+      batch.set(publicRef, { ...publicPayload, sold: false, createdAt: now });
+      if (listing.condition !== 'Frame Only') {
+        batch.set(rxRef, rxPayload);
+      }
     } else {
-      await updateDoc(ref, {
-        title: payload.title,
+      const updatePayload: Record<string, unknown> = {
+        title: publicPayload.title,
         brand: brandClean ? brandClean : deleteField(),
-        sellerAlias: payload.sellerAlias,
-        city: payload.city,
-        rightEye: payload.rightEye,
-        leftEye: payload.leftEye,
-        pdMm: payload.pdMm,
-        addPower: payload.addPower,
-        condition: payload.condition,
-        frameSize: payload.frameSize,
-        frameStyle: payload.frameStyle,
-        retailPriceInr: payload.retailPriceInr,
-        askingPriceInr: payload.askingPriceInr,
-        photoDataUrl: payload.photoDataUrl,
-        notes: payload.notes,
-        sold: payload.sold,
+        city: publicPayload.city,
+        frameSize: publicPayload.frameSize,
+        frameStyle: publicPayload.frameStyle,
+        retailPriceInr: publicPayload.retailPriceInr,
+        askingPriceInr: publicPayload.askingPriceInr,
+        photoDataUrl: publicPayload.photoDataUrl,
+        notes: publicPayload.notes,
+        sold: publicPayload.sold,
         updatedAt: now,
-      });
+      };
+      if (!listing.rxLocked) {
+        updatePayload.condition = publicPayload.condition;
+        updatePayload.rxCategory = publicPayload.rxCategory;
+        updatePayload.rxStrengthBand = publicPayload.rxStrengthBand;
+        updatePayload.hasAstigmatism = publicPayload.hasAstigmatism;
+        updatePayload.hasAdd = publicPayload.hasAdd;
+        if (listing.condition === 'Frame Only') {
+          batch.delete(rxRef);
+        } else {
+          batch.set(rxRef, rxPayload);
+        }
+      }
+      batch.update(publicRef, updatePayload);
     }
+    await batch.commit();
   } catch (err) {
-    handleFirestoreError(err, isNew ? OperationType.CREATE : OperationType.UPDATE, path);
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function updateListingSoldCloud(listingId: string, sold: boolean): Promise<void> {
+  const path = `listings/${listingId}`;
+  try {
+    await updateDoc(doc(db, 'listings', listingId), {
+      sold,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
 
 export async function deleteListingCloud(listingId: string): Promise<void> {
   const path = `listings/${listingId}`;
   try {
-    await deleteDoc(doc(db, 'listings', listingId));
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'listings', listingId, 'private', 'rx'));
+    batch.delete(doc(db, 'listings', listingId));
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
@@ -305,7 +432,7 @@ export function subscribeAlerts(
         const x = d.data();
         return {
           id: String(x.id ?? d.id),
-          ownerId: String(x.ownerId ?? uid),
+          ownerId: typeof x.ownerId === 'string' ? x.ownerId : undefined,
           isCloud: true,
           label: String(x.label ?? ''),
           rightEye: x.rightEye,
@@ -337,8 +464,8 @@ export async function saveAlertCloud(alert: BuyerAlert): Promise<void> {
       id: alert.id,
       ownerId: user.uid,
       label: alert.label.slice(0, 60),
-      rightEye: alert.rightEye,
-      leftEye: alert.leftEye,
+      rightEye: { ...alert.rightEye, axis: Math.round(alert.rightEye.axis) },
+      leftEye: { ...alert.leftEye, axis: Math.round(alert.leftEye.axis) },
       pdMm: alert.pdMm,
       preferredSize: alert.preferredSize,
       maxBudgetInr: Math.round(alert.maxBudgetInr),
@@ -376,6 +503,9 @@ export function subscribeDeals(
       sellerId: typeof x.sellerId === 'string' ? x.sellerId : undefined,
       buyerAlias: String(x.buyerAlias ?? ''),
       sellerAlias: String(x.sellerAlias ?? ''),
+      buyerAnonymized: Boolean(x.buyerAnonymized),
+      sellerAnonymized: Boolean(x.sellerAnonymized),
+      lastEventId: typeof x.lastEventId === 'string' ? x.lastEventId : undefined,
       city: String(x.city ?? ''),
       salePriceInr: Number(x.salePriceInr ?? 0),
       retailPriceInr: Number(x.retailPriceInr ?? 0),
@@ -389,6 +519,7 @@ export function subscribeDeals(
       checklist: x.checklist as OptometristChecklist,
       ...(typeof x.cancelReason === 'string' && x.cancelReason.trim() ? { cancelReason: x.cancelReason } : {}),
       ...(typeof x.disputeReason === 'string' && x.disputeReason.trim() ? { disputeReason: x.disputeReason } : {}),
+      timeline: [],
       messages: [],
       isCloud: true,
     };
@@ -430,9 +561,11 @@ export async function createDealCloud(deal: ExchangeDeal): Promise<void> {
   if (!user) throw new Error('Sign in required to create a cloud deal.');
   if (!deal.sellerId) throw new Error('Seller account missing on this listing.');
   const path = `deals/${deal.id}`;
+  const eventId = makeEventId();
   const now = serverTimestamp();
   try {
-    await setDoc(doc(db, 'deals', deal.id), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'deals', deal.id), {
       id: deal.id,
       listingId: deal.listingId,
       listingTitle: deal.listingTitle.slice(0, 80),
@@ -440,6 +573,9 @@ export async function createDealCloud(deal: ExchangeDeal): Promise<void> {
       sellerId: deal.sellerId,
       buyerAlias: deal.buyerAlias.slice(0, 40),
       sellerAlias: deal.sellerAlias.slice(0, 40),
+      buyerAnonymized: false,
+      sellerAnonymized: false,
+      lastEventId: eventId,
       city: deal.city.slice(0, 50),
       salePriceInr: Math.round(deal.salePriceInr),
       retailPriceInr: Math.round(deal.retailPriceInr),
@@ -448,37 +584,142 @@ export async function createDealCloud(deal: ExchangeDeal): Promise<void> {
       totalBuyerPaysInr: Math.round(deal.totalBuyerPaysInr),
       platformCutInr: Math.round(deal.platformCutInr),
       sellerPayoutInr: Math.round(deal.sellerPayoutInr),
-      matchTier: deal.matchTier,
+      matchTier: 'Frame Reuse',
       status: 'requested',
       checklist: deal.checklist,
       createdAt: now,
       updatedAt: now,
     });
+    batch.set(doc(db, 'deals', deal.id, 'events', eventId), {
+      id: eventId,
+      dealId: deal.id,
+      actorId: user.uid,
+      actorRole: 'buyer',
+      type: 'created',
+      fromStatus: null,
+      toStatus: 'requested',
+      note: `Exchange requested via ${deal.shippingMethod === 'insured_courier' ? 'Insured Courier' : 'Local Optometrist Pickup'} (no live escrow/payment).`,
+      createdAt: now,
+    });
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
   }
 }
 
 export async function updateDealCloud(
-  dealId: string,
+  deal: ExchangeDeal,
   patch: {
     status?: DealStatus;
     checklist?: OptometristChecklist;
     cancelReason?: string;
     disputeReason?: string;
+    note?: string;
   },
 ): Promise<void> {
-  const path = `deals/${dealId}`;
-  const cleaned: Record<string, unknown> = { updatedAt: serverTimestamp() };
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sign in required to update a cloud deal.');
+  const path = `deals/${deal.id}`;
+  const eventId = makeEventId();
+  const actorRole: 'buyer' | 'seller' = deal.buyerId === user.uid ? 'buyer' : 'seller';
+  const nextStatus = patch.status ?? deal.status;
+  const eventType =
+    patch.status === 'cancelled'
+      ? 'cancelled'
+      : patch.status === 'disputed'
+        ? 'disputed'
+        : patch.checklist !== undefined && patch.status === undefined
+          ? 'checklist_updated'
+          : 'status_changed';
+  const defaultNote =
+    eventType === 'cancelled'
+      ? `Cancelled: ${(patch.cancelReason ?? 'Cancelled by participant').trim().slice(0, 160)}`
+      : eventType === 'disputed'
+        ? `Disputed (no live escrow/refund): ${(patch.disputeReason ?? 'Issue flagged').trim().slice(0, 170)}`
+        : eventType === 'checklist_updated'
+          ? 'Updated optometrist verification checklist.'
+          : `Moved to ${DEAL_LABELS[nextStatus]}.`;
+
+  const now = serverTimestamp();
+  const cleaned: Record<string, unknown> = { lastEventId: eventId, updatedAt: now };
   if (patch.status !== undefined) cleaned.status = patch.status;
   if (patch.checklist !== undefined) cleaned.checklist = patch.checklist;
   if (patch.cancelReason) cleaned.cancelReason = patch.cancelReason.trim().slice(0, 160);
   if (patch.disputeReason) cleaned.disputeReason = patch.disputeReason.trim().slice(0, 200);
+
   try {
-    await updateDoc(doc(db, 'deals', dealId), cleaned);
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'deals', deal.id), cleaned);
+    if (actorRole === 'seller' && deal.status === 'requested' && nextStatus === 'optometrist_check') {
+      const listingSnap = await getDoc(doc(db, 'listings', deal.listingId));
+      if (listingSnap.exists() && listingSnap.data().condition !== 'Frame Only') {
+        const rxSnap = await getDoc(doc(db, 'listings', deal.listingId, 'private', 'rx'));
+        if (rxSnap.exists()) {
+          const rx = rxSnap.data();
+          batch.set(doc(db, 'deals', deal.id, 'private', 'rxSnapshot'), {
+            dealId: deal.id,
+            listingId: deal.listingId,
+            sellerId: user.uid,
+            rightEye: rx.rightEye,
+            leftEye: rx.leftEye,
+            pdMm: typeof rx.pdMm === 'number' ? rx.pdMm : null,
+            addPower: typeof rx.addPower === 'number' ? rx.addPower : null,
+            capturedAt: now,
+          });
+        }
+      }
+    }
+    batch.set(doc(db, 'deals', deal.id, 'events', eventId), {
+      id: eventId,
+      dealId: deal.id,
+      actorId: user.uid,
+      actorRole,
+      type: eventType,
+      fromStatus: deal.status,
+      toStatus: nextStatus,
+      note: (patch.note ?? defaultNote).trim().slice(0, 220),
+      createdAt: now,
+    });
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
+}
+
+export function subscribeDealEvents(
+  dealId: string,
+  onData: (events: DealTimelineEvent[]) => void,
+  onError: (msg: string) => void,
+): Unsubscribe {
+  const path = `deals/${dealId}/events`;
+  return onSnapshot(
+    collection(db, 'deals', dealId, 'events'),
+    (snap) => {
+      const events: DealTimelineEvent[] = snap.docs.map((d) => {
+        const x = d.data();
+        return {
+          id: String(x.id ?? d.id),
+          at: toIso(x.createdAt),
+          actor: String(x.actorRole ?? 'participant'),
+          actorId: typeof x.actorId === 'string' ? x.actorId : undefined,
+          actorRole: x.actorRole === 'buyer' || x.actorRole === 'seller' ? x.actorRole : undefined,
+          type: x.type,
+          fromStatus: x.fromStatus ?? null,
+          toStatus: x.toStatus,
+          note: String(x.note ?? ''),
+        };
+      });
+      events.sort((a, b) => a.at.localeCompare(b.at));
+      onData(events);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    },
+  );
 }
 
 export function subscribeDealMessages(
@@ -574,25 +815,139 @@ export async function saveWishlistCloud(uid: string, listingIds: string[]): Prom
   }
 }
 
-export async function deleteMyCloudData(uid: string): Promise<{ deletedCount: number }> {
-  let deletedCount = 0;
+export interface DeletionSummary {
+  deletedAlerts: number;
+  deletedRxDocs: number;
+  deletedListings: number;
+  anonymizedDeals: number;
+  skippedAlreadyAnonymized: number;
+  deletedWishlist: boolean;
+  deletedProfile: boolean;
+  deletedCount: number;
+  retainedAuditRecords: number;
+  errors: string[];
+}
+
+export async function deleteMyCloudData(uid: string): Promise<DeletionSummary> {
+  const summary: DeletionSummary = {
+    deletedAlerts: 0,
+    deletedRxDocs: 0,
+    deletedListings: 0,
+    anonymizedDeals: 0,
+    skippedAlreadyAnonymized: 0,
+    deletedWishlist: false,
+    deletedProfile: false,
+    deletedCount: 0,
+    retainedAuditRecords: 0,
+    errors: [],
+  };
+
+  // 1. Delete owner-private buyer alerts (contain Rx preferences).
   try {
     const alertSnap = await getDocs(query(collection(db, 'alerts'), where('ownerId', '==', uid)));
     for (const d of alertSnap.docs) {
-      await deleteDoc(doc(db, 'alerts', d.id));
-      deletedCount += 1;
+      try {
+        await deleteDoc(doc(db, 'alerts', d.id));
+        summary.deletedAlerts += 1;
+        summary.deletedCount += 1;
+      } catch (err) {
+        summary.errors.push(`alerts/${d.id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
+  } catch (err) {
+    summary.errors.push(`alerts query: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 2. Atomically delete private Rx subdoc and public listing together (no orphaned docs).
+  try {
     const listSnap = await getDocs(query(collection(db, 'listings'), where('ownerId', '==', uid)));
     for (const d of listSnap.docs) {
-      await deleteDoc(doc(db, 'listings', d.id));
-      deletedCount += 1;
+      try {
+        const hasRxDoc = d.data().condition !== 'Frame Only';
+        const batch = writeBatch(db);
+        if (hasRxDoc) {
+          batch.delete(doc(db, 'listings', d.id, 'private', 'rx'));
+        }
+        batch.delete(doc(db, 'listings', d.id));
+        await batch.commit();
+        if (hasRxDoc) {
+          summary.deletedRxDocs += 1;
+          summary.deletedCount += 1;
+        }
+        summary.deletedListings += 1;
+        summary.deletedCount += 1;
+      } catch (err) {
+        summary.errors.push(`listings/${d.id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
-    await deleteDoc(doc(db, 'wishlists', uid));
-    deletedCount += 1;
-    await deleteDoc(doc(db, 'users', uid));
-    deletedCount += 1;
-    return { deletedCount };
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `users/${uid}`);
+    summary.errors.push(`listings query: ${err instanceof Error ? err.message : String(err)}`);
   }
+
+  // 3. Anonymize retained two-party exchange deals (audit trail + counterparty protection).
+  const dealDocs = new Map<string, Record<string, unknown>>();
+  for (const field of ['buyerId', 'sellerId'] as const) {
+    try {
+      const snap = await getDocs(query(collection(db, 'deals'), where(field, '==', uid)));
+      for (const d of snap.docs) dealDocs.set(d.id, d.data());
+    } catch (err) {
+      summary.errors.push(`deals (${field}) query: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  for (const [dealId, data] of dealDocs.entries()) {
+    summary.retainedAuditRecords += 1;
+    const isBuyer = data.buyerId === uid;
+    const alreadyDone = isBuyer ? Boolean(data.buyerAnonymized) : Boolean(data.sellerAnonymized);
+    if (alreadyDone) {
+      summary.skippedAlreadyAnonymized += 1;
+      continue;
+    }
+    const eventId = makeEventId();
+    const now = serverTimestamp();
+    const role: 'buyer' | 'seller' = isBuyer ? 'buyer' : 'seller';
+    const status = String(data.status ?? 'requested');
+    try {
+      const batch = writeBatch(db);
+      batch.update(
+        doc(db, 'deals', dealId),
+        isBuyer
+          ? { buyerAlias: 'Deleted User', buyerAnonymized: true, lastEventId: eventId, updatedAt: now }
+          : { sellerAlias: 'Deleted User', sellerAnonymized: true, lastEventId: eventId, updatedAt: now },
+      );
+      batch.set(doc(db, 'deals', dealId, 'events', eventId), {
+        id: eventId,
+        dealId,
+        actorId: uid,
+        actorRole: role,
+        type: 'anonymized',
+        fromStatus: status,
+        toStatus: status,
+        note: 'Participant anonymized display alias during account deletion.',
+        createdAt: now,
+      });
+      await batch.commit();
+      summary.anonymizedDeals += 1;
+    } catch (err) {
+      summary.errors.push(`deals/${dealId} anonymize: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // 4. Delete wishlist & profile (idempotent no-op if already removed).
+  try {
+    await deleteDoc(doc(db, 'wishlists', uid));
+    summary.deletedWishlist = true;
+    summary.deletedCount += 1;
+  } catch (err) {
+    summary.errors.push(`wishlists/${uid}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  try {
+    await deleteDoc(doc(db, 'users', uid));
+    summary.deletedProfile = true;
+    summary.deletedCount += 1;
+  } catch (err) {
+    summary.errors.push(`users/${uid}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  return summary;
 }

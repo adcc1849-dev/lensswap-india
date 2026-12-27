@@ -73,5 +73,7 @@ export function validatePriceInr(label: string, val: number): ValidationResult<n
 export function validateSafeImageDataUrl(raw: string | null): boolean {
   if (!raw) return true;
   if (raw.length > 2_000_000) return false;
-  return /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(raw);
+  return /^data:image\/(?:png|jpeg|webp);base64,(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+    raw,
+  );
 }

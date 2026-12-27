@@ -64,6 +64,42 @@ export const DISPUTE_REASONS = [
   'Pricing or handover disagreement',
 ] as const;
 
+export type RxCategory = 'Single Vision' | 'Progressive / ADD' | 'Frame Only';
+export type RxStrengthBand = 'Frame Only' | 'Mild (0 to ±2.00)' | 'Moderate (±2.25 to ±4.00)' | 'Strong (±4.25+)';
+
+export interface PublicRxSummary {
+  rxCategory: RxCategory;
+  rxStrengthBand: RxStrengthBand;
+  hasAstigmatism: boolean;
+  hasAdd: boolean;
+}
+
+export function derivePublicRxSummary(input: {
+  condition: FrameCondition;
+  rightEye: EyePower;
+  leftEye: EyePower;
+  addPower: number | null;
+}): PublicRxSummary {
+  if (input.condition === 'Frame Only') {
+    return {
+      rxCategory: 'Frame Only',
+      rxStrengthBand: 'Frame Only',
+      hasAstigmatism: false,
+      hasAdd: false,
+    };
+  }
+  const hasAdd = input.addPower !== null && input.addPower > 0;
+  const maxSph = Math.max(Math.abs(input.rightEye.sph), Math.abs(input.leftEye.sph));
+  const rxStrengthBand: RxStrengthBand =
+    maxSph <= 2 ? 'Mild (0 to ±2.00)' : maxSph <= 4 ? 'Moderate (±2.25 to ±4.00)' : 'Strong (±4.25+)';
+  return {
+    rxCategory: hasAdd ? 'Progressive / ADD' : 'Single Vision',
+    rxStrengthBand,
+    hasAstigmatism: input.rightEye.cyl !== 0 || input.leftEye.cyl !== 0,
+    hasAdd,
+  };
+}
+
 export interface GlassesListing {
   id: string;
   createdAt: string;
@@ -85,6 +121,11 @@ export interface GlassesListing {
   sold: boolean;
   ownerId?: string;
   isCloud?: boolean;
+  rxLocked?: boolean;
+  rxCategory?: RxCategory;
+  rxStrengthBand?: RxStrengthBand;
+  hasAstigmatism?: boolean;
+  hasAdd?: boolean;
 }
 
 export interface BuyerAlert {
@@ -104,9 +145,7 @@ export interface OptometristPartner {
   name: string;
   city: string;
   area: string;
-  feeInr: number;
   services: string[];
-  hours: string;
 }
 
 export interface RxGlossaryEntry {
@@ -149,61 +188,49 @@ export const RX_GLOSSARY: RxGlossaryEntry[] = [
   },
 ];
 
-// Non-affiliated illustrative verification guidance per city (no partner clinics onboarded yet).
+// Non-affiliated city checklist guide only — no partner clinics, pricing, or hours claimed.
 export const OPTOMETRIST_PARTNERS: OptometristPartner[] = [
   {
     id: 'guide-blr',
-    name: 'Any Licensed Optometrist (Illustrative Guide)',
+    name: 'Any Licensed Optometrist (Non-Affiliated Guide)',
     city: 'Bengaluru',
-    area: 'No partner clinics onboarded yet — visit any local optical shop with a lensometer',
-    feeInr: 150,
+    area: 'No partner clinics onboarded — visit any local optical store with a lensometer and confirm fees/hours directly',
     services: ['Lensometer Power Check', 'PD Measurement', 'Ultrasonic Cleaning', 'Frame Adjustment'],
-    hours: 'Typical: 10:30 AM – 8:30 PM',
   },
   {
     id: 'guide-pune',
-    name: 'Any Licensed Optometrist (Illustrative Guide)',
+    name: 'Any Licensed Optometrist (Non-Affiliated Guide)',
     city: 'Pune',
-    area: 'No partner clinics onboarded yet — ask for a printed lensometer reading',
-    feeInr: 120,
+    area: 'No partner clinics onboarded — ask for a printed lensometer reading and confirm fees/hours directly',
     services: ['Lensometer Power Check', 'New Lens Fitting', 'Nose Pad Replacement'],
-    hours: 'Typical: 11:00 AM – 8:00 PM',
   },
   {
     id: 'guide-del',
-    name: 'Any Licensed Optometrist (Illustrative Guide)',
+    name: 'Any Licensed Optometrist (Non-Affiliated Guide)',
     city: 'New Delhi',
-    area: 'No partner clinics onboarded yet — verify R/L power & axis before payment',
-    feeInr: 200,
+    area: 'No partner clinics onboarded — verify R/L power & axis before payment; confirm fees/hours directly',
     services: ['Lensometer Power Check', 'PD Measurement', 'Hinge Tightening', 'New Lens Fitting'],
-    hours: 'Typical: 10:00 AM – 8:30 PM',
   },
   {
     id: 'guide-hyd',
-    name: 'Any Licensed Optometrist (Illustrative Guide)',
+    name: 'Any Licensed Optometrist (Non-Affiliated Guide)',
     city: 'Hyderabad',
-    area: 'No partner clinics onboarded yet — confirm PD & frame temple fit in person',
-    feeInr: 150,
+    area: 'No partner clinics onboarded — confirm PD & frame temple fit in person; confirm fees/hours directly',
     services: ['Lensometer Power Check', 'Ultrasonic Cleaning', 'Frame Adjustment'],
-    hours: 'Typical: 10:30 AM – 8:00 PM',
   },
   {
     id: 'guide-mum',
-    name: 'Any Licensed Optometrist (Illustrative Guide)',
+    name: 'Any Licensed Optometrist (Non-Affiliated Guide)',
     city: 'Mumbai',
-    area: 'No partner clinics onboarded yet — compare lenses against your written Rx',
-    feeInr: 200,
+    area: 'No partner clinics onboarded — compare lenses against your written Rx; confirm fees/hours directly',
     services: ['Lensometer Power Check', 'PD Measurement', 'New Lens Fitting', 'Sanitization'],
-    hours: 'Typical: 11:00 AM – 9:00 PM',
   },
   {
     id: 'guide-jpr',
-    name: 'Any Licensed Optometrist (Illustrative Guide)',
+    name: 'Any Licensed Optometrist (Non-Affiliated Guide)',
     city: 'Jaipur',
-    area: 'No partner clinics onboarded yet — check hinges, coatings & sanitization',
-    feeInr: 100,
+    area: 'No partner clinics onboarded — check hinges, coatings & sanitization; confirm fees/hours directly',
     services: ['Lensometer Power Check', 'Ultrasonic Cleaning', 'Nose Pad Replacement'],
-    hours: 'Typical: 10:30 AM – 8:00 PM',
   },
 ];
 

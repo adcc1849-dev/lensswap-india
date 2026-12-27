@@ -1,20 +1,16 @@
 rules_version = '2';
 
 // Assumed Data Model:
-// - /users/{userId}: { uid (immutable, == userId), displayName (1..80), handle (2..40), createdAt (timestamp == request.time), updatedAt (timestamp == request.time) } (NO PII / NO email)
-// - /listings/{listingId}: { id, ownerId (immutable), title (1..80), brand? (1..40), sellerAlias (1..40), city (1..50), rightEye, leftEye, pdMm: number|null, addPower: number|null, condition, frameSize, frameStyle, retailPriceInr: int, askingPriceInr: int, photoDataUrl: string|null (<= 600000), notes (<= 240), sold: bool, createdAt, updatedAt }
-// - /alerts/{alertId}: { id, ownerId (immutable), label (1..60), rightEye, leftEye, pdMm: number|null, preferredSize, maxBudgetInr: int, createdAt, updatedAt }
-// - /deals/{dealId}: { id, listingId, listingTitle, buyerId (immutable), sellerId (immutable), buyerAlias, sellerAlias, city, salePriceInr: int, retailPriceInr: int, shippingMethod, shippingCostInr: int, totalBuyerPaysInr: int, platformCutInr: int (exact rounded 10%), sellerPayoutInr: int, matchTier, status, checklist, cancelReason? (1..160), disputeReason? (1..200), createdAt, updatedAt }
-// - /deals/{dealId}/messages/{messageId}: { id, senderId (immutable), senderAlias (verified against deal), text (1..300), createdAt (timestamp == request.time) }
-// - /wishlists/{userId}: { uid (immutable, == userId), listingIds: list<string> (<= 100, unique, joined <= 6400 chars), updatedAt }
-//
-// Access Matrix:
-// - /users/{userId}: get: owner only; list: denied; create/update/delete: owner only
-// - /listings/{listingId}: get/list: signed-in users; create: signed-in (ownerId == auth.uid, sold == false); update/delete: ownerId only
-// - /alerts/{alertId}: get/list/create/update/delete: ownerId only
-// - /deals/{dealId}: get/list: buyerId or sellerId; create: signed-in buyer (deterministic id DEAL-<listingId>-<auth.uid>, listing exists, sold==false, title/city/sellerAlias/prices match, Frame Only => Frame Reuse, checklist all false, status=='requested'); update: role-split transitions on active deals only (seller: requested->optometrist_check->confirmed->shipped_ready & checklist; buyer: shipped_ready->completed; cancel w/ mandatory reason before shipped_ready by either party, seller on shipped_ready; dispute w/ mandatory reason on active deal by either party); delete: denied
-// - /deals/{dealId}/messages/{messageId}: get/list: deal participant; create: deal participant on active/disputed deal only (senderId == auth.uid, senderAlias verified); update/delete: denied
-// - /wishlists/{userId}: get/create/update/delete: owner only; list: denied
+// - /users/{userId}: { uid, displayName, handle, createdAt, updatedAt } (PII-free private profile; handle is display label, ACL uses uid).
+// - /listings/{listingId}: Public catalog metadata ONLY (NO exact SPH/CYL/AXIS/PD/ADD).
+//     Coarse summary (rxCategory, rxStrengthBand, hasAstigmatism, hasAdd) cross-checked bidirectionally against /private/rx.
+// - /listings/{listingId}/private/rx: Owner-only exact seller prescription (deleted atomically with listing or on Frame Only transition).
+// - /alerts/{alertId}: Private owner-only buyer Rx watch alerts.
+// - /deals/{dealId}: Deterministic ID `DEAL-{listingId}-{buyerId}`. Two-party exchange record with buyerAnonymized, sellerAnonymized, lastEventId.
+// - /deals/{dealId}/private/rxSnapshot: Immutable Rx snapshot captured atomically when seller accepts requested -> optometrist_check on non-Frame-Only listings.
+// - /deals/{dealId}/events/{eventId}: Append-only, server-timestamped transaction history coupled atomically via NEW lastEventId.
+// - /deals/{dealId}/messages/{messageId}: Immutable two-party coordination messages (open deals only, non-anonymized participants).
+// - /wishlists/{userId}: Owner-only saved listing IDs.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -51,7 +47,7 @@ service cloud.firestore {
         && hasOnlyAllowedFields(eye, ['sph', 'cyl', 'axis'])
         && eye.sph is number && eye.sph >= -20 && eye.sph <= 20
         && eye.cyl is number && eye.cyl >= -10 && eye.cyl <= 10
-        && eye.axis is number && eye.axis >= 0 && eye.axis <= 180;
+        && eye.axis is int && eye.axis >= 0 && eye.axis <= 180;
     }
 
     function isValidOptionalPd(pd) {
@@ -68,6 +64,11 @@ service cloud.firestore {
           && photo.matches('^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$'));
     }
 
+    function handleMatchesProfile(alias) {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return exists(userPath) && get(userPath).data.handle == alias;
+    }
+
     function isValidUser(data) {
       return hasRequiredFields(data, ['uid', 'displayName', 'handle', 'createdAt', 'updatedAt'])
         && hasOnlyAllowedFields(data, ['uid', 'displayName', 'handle', 'createdAt', 'updatedAt'])
@@ -79,18 +80,33 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidListingSummaryShape(data) {
+      return (data.condition == 'Frame Only'
+          && data.rxCategory == 'Frame Only'
+          && data.rxStrengthBand == 'Frame Only'
+          && data.hasAstigmatism == false
+          && data.hasAdd == false)
+        || (data.condition != 'Frame Only'
+          && data.rxCategory in ['Single Vision', 'Progressive / ADD']
+          && data.rxStrengthBand in ['Mild (0 to ±2.00)', 'Moderate (±2.25 to ±4.00)', 'Strong (±4.25+)']
+          && data.hasAstigmatism is bool
+          && data.hasAdd is bool
+          && ((data.hasAdd == true && data.rxCategory == 'Progressive / ADD')
+            || (data.hasAdd == false && data.rxCategory == 'Single Vision')));
+    }
+
     function isValidListing(data) {
       return hasRequiredFields(data, [
           'id', 'ownerId', 'title', 'sellerAlias', 'city',
-          'rightEye', 'leftEye', 'pdMm', 'addPower',
           'condition', 'frameSize', 'frameStyle',
+          'rxCategory', 'rxStrengthBand', 'hasAstigmatism', 'hasAdd',
           'retailPriceInr', 'askingPriceInr', 'photoDataUrl',
           'notes', 'sold', 'createdAt', 'updatedAt'
         ])
         && hasOnlyAllowedFields(data, [
           'id', 'ownerId', 'title', 'brand', 'sellerAlias', 'city',
-          'rightEye', 'leftEye', 'pdMm', 'addPower',
           'condition', 'frameSize', 'frameStyle',
+          'rxCategory', 'rxStrengthBand', 'hasAstigmatism', 'hasAdd',
           'retailPriceInr', 'askingPriceInr', 'photoDataUrl',
           'notes', 'sold', 'createdAt', 'updatedAt'
         ])
@@ -98,15 +114,13 @@ service cloud.firestore {
         && isNonBlank(data.ownerId, 128)
         && isNonBlank(data.title, 80)
         && (!('brand' in data) || isNonBlank(data.brand, 40))
-        && isNonBlank(data.sellerAlias, 40)
+        && data.sellerAlias is string && data.sellerAlias.size() >= 2 && data.sellerAlias.size() <= 40
+        && data.sellerAlias.matches('^[a-zA-Z0-9_.-]+$')
         && isNonBlank(data.city, 50)
-        && isValidEyePower(data.rightEye)
-        && isValidEyePower(data.leftEye)
-        && isValidOptionalPd(data.pdMm)
-        && isValidOptionalAdd(data.addPower)
         && data.condition in ['Like New', 'Gently Used', 'Good', 'Frame Only']
         && data.frameSize in ['Small', 'Medium', 'Large']
         && data.frameStyle in ['Rectangle', 'Round', 'Wayfarer', 'Aviator', 'Cat-Eye', 'Rimless']
+        && isValidListingSummaryShape(data)
         && data.retailPriceInr is int && data.retailPriceInr >= 100 && data.retailPriceInr <= 100000
         && data.askingPriceInr is int && data.askingPriceInr >= 100 && data.askingPriceInr <= 100000
         && data.askingPriceInr <= data.retailPriceInr
@@ -115,6 +129,62 @@ service cloud.firestore {
         && data.sold is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    // Pure CEL range comparison (no math.max / math.abs in Firestore Rules).
+    function rxMatchesSummaryValues(listingData, rxData) {
+      let r = rxData.rightEye.sph;
+      let l = rxData.leftEye.sph;
+      let rxHasAdd = rxData.addPower != null && rxData.addPower > 0;
+      let rxHasAstig = rxData.rightEye.cyl != 0 || rxData.leftEye.cyl != 0;
+      return listingData.hasAdd == rxHasAdd
+        && listingData.hasAstigmatism == rxHasAstig
+        && (((r >= -2 && r <= 2 && l >= -2 && l <= 2) && listingData.rxStrengthBand == 'Mild (0 to ±2.00)')
+          || ((!(r >= -2 && r <= 2 && l >= -2 && l <= 2) && (r >= -4 && r <= 4 && l >= -4 && l <= 4)) && listingData.rxStrengthBand == 'Moderate (±2.25 to ±4.00)')
+          || ((r < -4 || r > 4 || l < -4 || l > 4) && listingData.rxStrengthBand == 'Strong (±4.25+)'));
+    }
+
+    // Guard existsAfter BEFORE binding getAfter(...).data to avoid eager-let null traps.
+    function publicSummaryMatchesRxAfter(listingId, listingData) {
+      let rxPath = /databases/$(database)/documents/listings/$(listingId)/private/rx;
+      return existsAfter(rxPath) && rxMatchesSummaryValues(listingData, getAfter(rxPath).data);
+    }
+
+    function privateRxMatchesPublicAfter(listingId, rxData) {
+      let listingPath = /databases/$(database)/documents/listings/$(listingId);
+      return existsAfter(listingPath)
+        && getAfter(listingPath).data.condition != 'Frame Only'
+        && rxMatchesSummaryValues(getAfter(listingPath).data, rxData);
+    }
+
+    function isValidPrivateRx(data) {
+      return hasRequiredFields(data, ['listingId', 'ownerId', 'rightEye', 'leftEye', 'pdMm', 'addPower', 'updatedAt'])
+        && hasOnlyAllowedFields(data, ['listingId', 'ownerId', 'rightEye', 'leftEye', 'pdMm', 'addPower', 'updatedAt'])
+        && isNonBlank(data.listingId, 64)
+        && isNonBlank(data.ownerId, 128)
+        && isValidEyePower(data.rightEye)
+        && isValidEyePower(data.leftEye)
+        && isValidOptionalPd(data.pdMm)
+        && isValidOptionalAdd(data.addPower)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRxSnapshot(data, dealId) {
+      return hasRequiredFields(data, ['dealId', 'listingId', 'sellerId', 'rightEye', 'leftEye', 'pdMm', 'addPower', 'capturedAt'])
+        && hasOnlyAllowedFields(data, ['dealId', 'listingId', 'sellerId', 'rightEye', 'leftEye', 'pdMm', 'addPower', 'capturedAt'])
+        && data.dealId == dealId
+        && isNonBlank(data.listingId, 64)
+        && isNonBlank(data.sellerId, 128)
+        && isValidEyePower(data.rightEye)
+        && isValidEyePower(data.leftEye)
+        && isValidOptionalPd(data.pdMm)
+        && isValidOptionalAdd(data.addPower)
+        && data.capturedAt is timestamp;
+    }
+
+    function isListingOwner(listingId) {
+      let listingPath = /databases/$(database)/documents/listings/$(listingId);
+      return exists(listingPath) && get(listingPath).data.ownerId == request.auth.uid;
     }
 
     function isValidAlert(data) {
@@ -160,21 +230,20 @@ service cloud.firestore {
         || (data.shippingMethod == 'insured_courier' && data.shippingCostInr == 99);
     }
 
-    function isValidDeal(data) {
+    function isValidDealCreate(data) {
       return hasRequiredFields(data, [
           'id', 'listingId', 'listingTitle', 'buyerId', 'sellerId',
-          'buyerAlias', 'sellerAlias', 'city',
+          'buyerAlias', 'sellerAlias', 'buyerAnonymized', 'sellerAnonymized', 'lastEventId', 'city',
           'salePriceInr', 'retailPriceInr', 'shippingMethod', 'shippingCostInr',
           'totalBuyerPaysInr', 'platformCutInr', 'sellerPayoutInr',
           'matchTier', 'status', 'checklist', 'createdAt', 'updatedAt'
         ])
         && hasOnlyAllowedFields(data, [
           'id', 'listingId', 'listingTitle', 'buyerId', 'sellerId',
-          'buyerAlias', 'sellerAlias', 'city',
+          'buyerAlias', 'sellerAlias', 'buyerAnonymized', 'sellerAnonymized', 'lastEventId', 'city',
           'salePriceInr', 'retailPriceInr', 'shippingMethod', 'shippingCostInr',
           'totalBuyerPaysInr', 'platformCutInr', 'sellerPayoutInr',
-          'matchTier', 'status', 'checklist', 'cancelReason', 'disputeReason',
-          'createdAt', 'updatedAt'
+          'matchTier', 'status', 'checklist', 'createdAt', 'updatedAt'
         ])
         && isNonBlank(data.id, 200)
         && isNonBlank(data.listingId, 64)
@@ -184,6 +253,7 @@ service cloud.firestore {
         && data.buyerId != data.sellerId
         && isNonBlank(data.buyerAlias, 40)
         && isNonBlank(data.sellerAlias, 40)
+        && isNonBlank(data.lastEventId, 64)
         && isNonBlank(data.city, 50)
         && data.salePriceInr is int && data.salePriceInr >= 100 && data.salePriceInr <= 100000
         && data.retailPriceInr is int && data.retailPriceInr >= 100 && data.retailPriceInr <= 100000
@@ -194,13 +264,18 @@ service cloud.firestore {
         && data.platformCutInr == math.round(data.salePriceInr * 0.1)
         && data.sellerPayoutInr is int && data.sellerPayoutInr >= 0 && data.sellerPayoutInr <= data.salePriceInr
         && data.platformCutInr + data.sellerPayoutInr == data.salePriceInr
-        && data.matchTier in ['Exact Match', 'Close Fit', 'Frame Reuse']
+        && isValidChecklist(data.checklist);
+    }
+
+    // Lightweight mutable-field check for deal updates (keeps CEL evaluation well below 1000 ops).
+    function isValidDealUpdateFields(data) {
+      return isNonBlank(data.lastEventId, 64)
+        && data.buyerAnonymized is bool
+        && data.sellerAnonymized is bool
         && data.status in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready', 'completed', 'cancelled', 'disputed']
         && (!('cancelReason' in data) || isNonBlank(data.cancelReason, 160))
         && (!('disputeReason' in data) || isNonBlank(data.disputeReason, 200))
-        && isValidChecklist(data.checklist)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && isValidChecklist(data.checklist);
     }
 
     function listingMatchesDeal(data) {
@@ -212,8 +287,7 @@ service cloud.firestore {
         && get(listingPath).data.sellerAlias == data.sellerAlias
         && get(listingPath).data.city == data.city
         && get(listingPath).data.askingPriceInr == data.salePriceInr
-        && get(listingPath).data.retailPriceInr == data.retailPriceInr
-        && (get(listingPath).data.condition != 'Frame Only' || data.matchTier == 'Frame Reuse');
+        && get(listingPath).data.retailPriceInr == data.retailPriceInr;
     }
 
     function isDealParticipant(dealId) {
@@ -224,9 +298,22 @@ service cloud.firestore {
           || get(dealPath).data.sellerId == request.auth.uid);
     }
 
+    function isDealParticipantAfter(dealId) {
+      let dealPath = /databases/$(database)/documents/deals/$(dealId);
+      return isAuthenticated()
+        && existsAfter(dealPath)
+        && (getAfter(dealPath).data.buyerId == request.auth.uid
+          || getAfter(dealPath).data.sellerId == request.auth.uid);
+    }
+
+    // Read post-commit deal state so a participant cannot send a message in the same batch as self-anonymization.
     function isDealOpenForMessages(dealId) {
       let dealPath = /databases/$(database)/documents/deals/$(dealId);
-      return get(dealPath).data.status in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready', 'disputed'];
+      let deal = getAfter(dealPath).data;
+      return existsAfter(dealPath)
+        && deal.status in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready', 'disputed']
+        && ((deal.buyerId == request.auth.uid && deal.buyerAnonymized == false)
+          || (deal.sellerId == request.auth.uid && deal.sellerAnonymized == false));
     }
 
     function isMessageAliasValid(dealId, data) {
@@ -245,45 +332,128 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidDealEvent(data) {
+      return hasRequiredFields(data, ['id', 'dealId', 'actorId', 'actorRole', 'type', 'fromStatus', 'toStatus', 'note', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['id', 'dealId', 'actorId', 'actorRole', 'type', 'fromStatus', 'toStatus', 'note', 'createdAt'])
+        && isNonBlank(data.id, 64)
+        && isNonBlank(data.dealId, 200)
+        && isNonBlank(data.actorId, 128)
+        && data.actorRole in ['buyer', 'seller']
+        && data.type in ['created', 'checklist_updated', 'status_changed', 'cancelled', 'disputed', 'anonymized']
+        && (data.fromStatus == null || data.fromStatus in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready', 'completed', 'cancelled', 'disputed'])
+        && data.toStatus in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready', 'completed', 'cancelled', 'disputed']
+        && isNonBlank(data.note, 220)
+        && data.createdAt is timestamp;
+    }
+
+    function isAuthorizedDealUpdateEvent(dealPath, dealAfter, ev) {
+      let dealBefore = get(dealPath).data;
+      let diffKeys = dealAfter.diff(dealBefore).affectedKeys();
+      return ev.fromStatus == dealBefore.status
+        && ((ev.type == 'checklist_updated'
+            && ev.actorRole == 'seller'
+            && ev.toStatus == ev.fromStatus
+            && diffKeys.hasAny(['checklist']))
+          || (ev.type == 'status_changed'
+            && ev.toStatus != ev.fromStatus
+            && !(ev.toStatus in ['cancelled', 'disputed']))
+          || (ev.type == 'cancelled'
+            && ev.toStatus == 'cancelled'
+            && diffKeys.hasAny(['cancelReason']))
+          || (ev.type == 'disputed'
+            && ev.toStatus == 'disputed'
+            && diffKeys.hasAny(['disputeReason']))
+          || (ev.type == 'anonymized'
+            && ev.toStatus == ev.fromStatus
+            && ((ev.actorRole == 'buyer' && dealBefore.buyerAnonymized == false && dealAfter.buyerAnonymized == true)
+              || (ev.actorRole == 'seller' && dealBefore.sellerAnonymized == false && dealAfter.sellerAnonymized == true))));
+    }
+
+    function isAuthorizedDealEvent(dealId, ev) {
+      let dealPath = /databases/$(database)/documents/deals/$(dealId);
+      let dealAfter = getAfter(dealPath).data;
+      return dealAfter.lastEventId == ev.id
+        && ev.toStatus == dealAfter.status
+        && ((dealAfter.buyerId == request.auth.uid && ev.actorRole == 'buyer')
+          || (dealAfter.sellerId == request.auth.uid && ev.actorRole == 'seller'))
+        && ((ev.type == 'created'
+            && !exists(dealPath)
+            && ev.fromStatus == null
+            && ev.toStatus == 'requested'
+            && ev.actorRole == 'buyer')
+          || (exists(dealPath) && isAuthorizedDealUpdateEvent(dealPath, dealAfter, ev)));
+    }
+
+    function hasNewAfterEvent(dealId, eventId, fromStatus, toStatus) {
+      let eventPath = /databases/$(database)/documents/deals/$(dealId)/events/$(eventId);
+      return !exists(eventPath)
+        && existsAfter(eventPath)
+        && getAfter(eventPath).data.actorId == request.auth.uid
+        && getAfter(eventPath).data.fromStatus == fromStatus
+        && getAfter(eventPath).data.toStatus == toStatus
+        && getAfter(eventPath).data.createdAt == request.time;
+    }
+
+    function hasRequiredRxSnapshotOnAccept(dealId, prevData, nextData) {
+      let listingPath = /databases/$(database)/documents/listings/$(prevData.listingId);
+      let rxPath = /databases/$(database)/documents/listings/$(prevData.listingId)/private/rx;
+      let snapPath = /databases/$(database)/documents/deals/$(dealId)/private/rxSnapshot;
+      return !(prevData.status == 'requested' && nextData.status == 'optometrist_check')
+        || (exists(listingPath) && get(listingPath).data.condition == 'Frame Only')
+        || (exists(rxPath) && existsAfter(snapPath));
+    }
+
     function isValidWishlist(data) {
-      // join('') implicitly rejects non-string elements (fail-closed) and bounds total serialized ID bytes.
       return hasRequiredFields(data, ['uid', 'listingIds', 'updatedAt'])
         && hasOnlyAllowedFields(data, ['uid', 'listingIds', 'updatedAt'])
         && isNonBlank(data.uid, 128)
         && data.listingIds is list
         && data.listingIds.size() <= 100
+        && !('' in data.listingIds)
         && data.listingIds.size() == data.listingIds.toSet().size()
         && data.listingIds.join('').size() <= 6400
         && data.updatedAt is timestamp;
     }
 
-    function isAuthorizedDealUpdate(prevData, nextData) {
-      let isSeller = prevData.sellerId == request.auth.uid;
-      let isBuyer = prevData.buyerId == request.auth.uid;
+    function isAnonymizationUpdate(prevData, nextData, changedKeys) {
+      return (prevData.buyerId == request.auth.uid
+          && prevData.buyerAnonymized == false
+          && nextData.buyerAnonymized == true
+          && nextData.buyerAlias == 'Deleted User'
+          && changedKeys.hasOnly(['buyerAlias', 'buyerAnonymized', 'lastEventId', 'updatedAt']))
+        || (prevData.sellerId == request.auth.uid
+          && prevData.sellerAnonymized == false
+          && nextData.sellerAnonymized == true
+          && nextData.sellerAlias == 'Deleted User'
+          && changedKeys.hasOnly(['sellerAlias', 'sellerAnonymized', 'lastEventId', 'updatedAt']));
+    }
+
+    function isWorkflowDealUpdate(prevData, nextData, changedKeys) {
+      let isSeller = prevData.sellerId == request.auth.uid && prevData.sellerAnonymized == false;
+      let isBuyer = prevData.buyerId == request.auth.uid && prevData.buyerAnonymized == false;
       let prev = prevData.status;
       let next = nextData.status;
-      let changedKeys = nextData.diff(prevData).affectedKeys();
 
       return prev in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready']
         && ((isSeller
             && prev in ['requested', 'optometrist_check', 'confirmed']
             && next == prev
-            && changedKeys.hasOnly(['checklist', 'updatedAt'])
+            && changedKeys.hasOnly(['checklist', 'lastEventId', 'updatedAt'])
             && changedKeys.hasAny(['checklist']))
           || (isSeller
-            && changedKeys.hasOnly(['status', 'updatedAt'])
+            && changedKeys.hasOnly(['status', 'lastEventId', 'updatedAt'])
             && ((prev == 'requested' && next == 'optometrist_check')
               || (prev == 'optometrist_check' && next == 'confirmed')
               || (prev == 'confirmed' && next == 'shipped_ready')))
           || (isBuyer
-            && changedKeys.hasOnly(['status', 'updatedAt'])
+            && changedKeys.hasOnly(['status', 'lastEventId', 'updatedAt'])
             && prev == 'shipped_ready' && next == 'completed')
-          || (changedKeys.hasOnly(['status', 'cancelReason', 'updatedAt'])
+          || (changedKeys.hasOnly(['status', 'cancelReason', 'lastEventId', 'updatedAt'])
             && next == 'cancelled'
             && 'cancelReason' in nextData
             && ((prev in ['requested', 'optometrist_check', 'confirmed'] && (isBuyer || isSeller))
               || (prev == 'shipped_ready' && isSeller)))
-          || (changedKeys.hasOnly(['status', 'disputeReason', 'updatedAt'])
+          || (changedKeys.hasOnly(['status', 'disputeReason', 'lastEventId', 'updatedAt'])
             && next == 'disputed'
             && 'disputeReason' in nextData
             && prev in ['optometrist_check', 'confirmed', 'shipped_ready']
@@ -313,14 +483,57 @@ service cloud.firestore {
         && request.resource.data.sold == false
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time
-        && isValidListing(request.resource.data);
+        && handleMatchesProfile(request.resource.data.sellerAlias)
+        && isValidListing(request.resource.data)
+        && ((request.resource.data.condition == 'Frame Only'
+            && !existsAfter(/databases/$(database)/documents/listings/$(listingId)/private/rx))
+          || (request.resource.data.condition != 'Frame Only'
+            && publicSummaryMatchesRxAfter(listingId, request.resource.data)));
       allow update: if isAuthenticated()
         && resource.data.ownerId == request.auth.uid
-        && areImmutableFieldsUnchanged(['id', 'ownerId', 'createdAt'])
+        && areImmutableFieldsUnchanged(['id', 'ownerId', 'sellerAlias', 'createdAt'])
         && request.resource.data.updatedAt == request.time
-        && isValidListing(request.resource.data);
+        && isValidListing(request.resource.data)
+        && (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sold', 'updatedAt'])
+          || (request.resource.data.condition == 'Frame Only'
+            && !existsAfter(/databases/$(database)/documents/listings/$(listingId)/private/rx))
+          || (request.resource.data.condition != 'Frame Only'
+            && publicSummaryMatchesRxAfter(listingId, request.resource.data)));
       allow delete: if isAuthenticated()
-        && resource.data.ownerId == request.auth.uid;
+        && resource.data.ownerId == request.auth.uid
+        && !existsAfter(/databases/$(database)/documents/listings/$(listingId)/private/rx);
+
+      match /private/{docId} {
+        // Strictly owner-only: approved buyers read the immutable /deals/{dealId}/private/rxSnapshot instead.
+        allow get: if isAuthenticated()
+          && docId == 'rx'
+          && ((resource != null && resource.data.ownerId == request.auth.uid)
+            || (resource == null && isListingOwner(listingId)));
+        allow list: if false;
+        allow create: if isAuthenticated()
+          && docId == 'rx'
+          && request.resource.data.listingId == listingId
+          && request.resource.data.ownerId == request.auth.uid
+          && existsAfter(/databases/$(database)/documents/listings/$(listingId))
+          && getAfter(/databases/$(database)/documents/listings/$(listingId)).data.ownerId == request.auth.uid
+          && request.resource.data.updatedAt == request.time
+          && isValidPrivateRx(request.resource.data)
+          && privateRxMatchesPublicAfter(listingId, request.resource.data);
+        allow update: if isAuthenticated()
+          && docId == 'rx'
+          && resource.data.ownerId == request.auth.uid
+          && areImmutableFieldsUnchanged(['listingId', 'ownerId'])
+          && request.resource.data.updatedAt == request.time
+          && isValidPrivateRx(request.resource.data)
+          && privateRxMatchesPublicAfter(listingId, request.resource.data);
+        allow delete: if isAuthenticated()
+          && docId == 'rx'
+          && ((resource != null && resource.data.ownerId == request.auth.uid)
+            || (resource == null && isListingOwner(listingId)))
+          && (resource == null
+            || !existsAfter(/databases/$(database)/documents/listings/$(listingId))
+            || getAfter(/databases/$(database)/documents/listings/$(listingId)).data.condition == 'Frame Only');
+      }
     }
 
     match /alerts/{alertId} {
@@ -349,22 +562,63 @@ service cloud.firestore {
         && request.resource.data.id == dealId
         && dealId == ('DEAL-' + request.resource.data.listingId + '-' + request.auth.uid)
         && request.resource.data.buyerId == request.auth.uid
+        && request.resource.data.buyerAnonymized == false
+        && request.resource.data.sellerAnonymized == false
         && request.resource.data.status == 'requested'
-        && !('cancelReason' in request.resource.data)
-        && !('disputeReason' in request.resource.data)
+        && request.resource.data.matchTier == 'Frame Reuse'
         && request.resource.data.createdAt == request.time
         && request.resource.data.updatedAt == request.time
-        && isValidDeal(request.resource.data)
+        && isValidDealCreate(request.resource.data)
         && isEmptyChecklist(request.resource.data.checklist)
-        && listingMatchesDeal(request.resource.data);
+        && handleMatchesProfile(request.resource.data.buyerAlias)
+        && listingMatchesDeal(request.resource.data)
+        && hasNewAfterEvent(dealId, request.resource.data.lastEventId, null, 'requested');
       allow update: if isAuthenticated()
         && (resource.data.buyerId == request.auth.uid
           || resource.data.sellerId == request.auth.uid)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'checklist', 'cancelReason', 'disputeReason', 'updatedAt'])
+        && request.resource.data.lastEventId != resource.data.lastEventId
         && request.resource.data.updatedAt == request.time
-        && isValidDeal(request.resource.data)
-        && isAuthorizedDealUpdate(resource.data, request.resource.data);
+        && isValidDealUpdateFields(request.resource.data)
+        && (isWorkflowDealUpdate(resource.data, request.resource.data, request.resource.data.diff(resource.data).affectedKeys())
+          || isAnonymizationUpdate(resource.data, request.resource.data, request.resource.data.diff(resource.data).affectedKeys()))
+        && hasRequiredRxSnapshotOnAccept(dealId, resource.data, request.resource.data)
+        && hasNewAfterEvent(dealId, request.resource.data.lastEventId, resource.data.status, request.resource.data.status);
       allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if docId == 'rxSnapshot' && isDealParticipant(dealId);
+        allow list: if false;
+        allow create: if docId == 'rxSnapshot'
+          && isAuthenticated()
+          && exists(/databases/$(database)/documents/deals/$(dealId))
+          && get(/databases/$(database)/documents/deals/$(dealId)).data.sellerId == request.auth.uid
+          && get(/databases/$(database)/documents/deals/$(dealId)).data.status == 'requested'
+          && getAfter(/databases/$(database)/documents/deals/$(dealId)).data.status == 'optometrist_check'
+          && request.resource.data.listingId == get(/databases/$(database)/documents/deals/$(dealId)).data.listingId
+          && request.resource.data.sellerId == request.auth.uid
+          && request.resource.data.capturedAt == request.time
+          && isValidRxSnapshot(request.resource.data, dealId)
+          && exists(/databases/$(database)/documents/listings/$(request.resource.data.listingId))
+          && get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.condition != 'Frame Only'
+          && exists(/databases/$(database)/documents/listings/$(request.resource.data.listingId)/private/rx)
+          && request.resource.data.rightEye == get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)/private/rx).data.rightEye
+          && request.resource.data.leftEye == get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)/private/rx).data.leftEye
+          && request.resource.data.pdMm == get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)/private/rx).data.pdMm
+          && request.resource.data.addPower == get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)/private/rx).data.addPower;
+        allow update, delete: if false;
+      }
+
+      match /events/{eventId} {
+        allow get, list: if isDealParticipant(dealId);
+        allow create: if isDealParticipantAfter(dealId)
+          && request.resource.data.id == eventId
+          && request.resource.data.dealId == dealId
+          && request.resource.data.actorId == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && isValidDealEvent(request.resource.data)
+          && isAuthorizedDealEvent(dealId, request.resource.data);
+        allow update, delete: if false;
+      }
 
       match /messages/{messageId} {
         allow get, list: if isDealParticipant(dealId);

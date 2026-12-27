@@ -208,4 +208,101 @@ describe('deals, dedup, reasons, disputes, receipts, and CSV safety', () => {
     expect(cut.commissionInr).toBe(100);
     expect(cut.sellerPayoutInr).toBe(900);
   });
+
+  it('enforces Close Fit disqualifiers independently of score across strict, standard, and flexible presets', () => {
+    const base = {
+      ...SAMPLE_LISTINGS[0],
+      condition: 'Like New' as const,
+      rightEye: { sph: -2.0, cyl: -0.5, axis: 90 },
+      leftEye: { sph: -2.0, cyl: -0.5, axis: 90 },
+      pdMm: 62,
+      addPower: null as number | null,
+    };
+
+    for (const preset of ['strict', 'standard', 'flexible'] as const) {
+      // 1. 5 mm PD mismatch -> Frame Reuse even when SPH/CYL/AXIS are identical (score 80)
+      const pdFail = scorePrescriptionMatch(base.rightEye, base.leftEye, 57, base, null, preset);
+      expect(pdFail.score).toBe(80);
+      expect(pdFail.tier).toBe('Frame Reuse');
+      expect(pdFail.explanation.some((l) => l.includes('ΔPD 5.0 mm'))).toBe(true);
+
+      // 2. 90° axis mismatch -> Frame Reuse
+      const axisFail = scorePrescriptionMatch(
+        { sph: -2.0, cyl: -0.5, axis: 0 },
+        { sph: -2.0, cyl: -0.5, axis: 0 },
+        62,
+        base,
+        null,
+        preset,
+      );
+      expect(axisFail.tier).toBe('Frame Reuse');
+      expect(axisFail.deltaRightAxis).toBe(90);
+      expect(axisFail.explanation.some((l) => l.includes('ΔAXIS 90°'))).toBe(true);
+
+      // 3. +1.00 D ADD mismatch -> Frame Reuse even when score is high (82)
+      const addFail = scorePrescriptionMatch(
+        base.rightEye,
+        base.leftEye,
+        62,
+        { ...base, addPower: 2.0 },
+        1.0,
+        preset,
+      );
+      expect(addFail.score).toBe(82);
+      expect(addFail.tier).toBe('Frame Reuse');
+      expect(addFail.explanation.some((l) => l.includes('ΔADD 1.00 D'))).toBe(true);
+
+      // 4. One-sided CYL = 0: axis comparison not applicable (delta axis = 0, no axis penalty)
+      const oneSided = scorePrescriptionMatch(
+        { sph: -2.0, cyl: 0, axis: 0 },
+        { sph: -2.0, cyl: 0, axis: 0 },
+        62,
+        base,
+        null,
+        preset,
+      );
+      expect(oneSided.deltaRightAxis).toBe(0);
+      expect(oneSided.deltaLeftAxis).toBe(0);
+      expect(oneSided.explanation.some((l) => l.includes('0.00 CYL (spherical)'))).toBe(true);
+      expect(oneSided.tier).toBe(preset === 'flexible' ? 'Exact Match' : 'Close Fit');
+
+      // 5. Missing PD explicitly flagged and capped below Exact Match
+      const missingPd = scorePrescriptionMatch(base.rightEye, base.leftEye, null, base, null, preset);
+      expect(missingPd.missingMeasurements).toContain('Your PD');
+      expect(missingPd.tier).toBe('Close Fit');
+      expect(missingPd.medicalWarning).toContain('clinical suitability');
+    }
+
+    // Locked private Rx listing returns safe summary without fabricated match score
+    const locked = scorePrescriptionMatch(
+      base.rightEye,
+      base.leftEye,
+      62,
+      { ...base, rxLocked: true, rxCategory: 'Single Vision', rxStrengthBand: 'Mild (0 to ±2.00)', hasAstigmatism: true, hasAdd: false },
+      null,
+      'strict',
+    );
+    expect(locked.rxLocked).toBe(true);
+    expect(locked.score).toBe(0);
+    expect(locked.tier).toBe('Frame Reuse');
+    expect(locked.explanation.some((l) => l.includes('Optometrist Check'))).toBe(true);
+  });
+
+  it('blocks local messages on cancelled and completed deals', () => {
+    const base = createDefaultState();
+    const created = createDeal(base, SAMPLE_LISTINGS[0], 'buyer_a', 'Exact Match');
+    const id = created.deal!.id;
+
+    const cancelled = cancelDeal(created.state, id, 'Changed mind', 'buyer_a');
+    const msgAfterCancel = addDealMessage(cancelled, id, 'buyer_a', 'Still there?');
+    expect(msgAfterCancel.error).toContain('closed');
+    expect(msgAfterCancel.state.deals.find((d) => d.id === id)?.messages.length).toBe(1);
+
+    let done = created.state;
+    for (let i = 0; i < 4; i += 1) done = advanceDealStatus(done, id, 'seller');
+    expect(done.deals.find((d) => d.id === id)?.status).toBe('completed');
+    const msgAfterDone = addDealMessage(done, id, 'buyer_a', 'Ping after completion');
+    expect(msgAfterDone.error).toContain('closed');
+    expect(msgAfterDone.state.deals.find((d) => d.id === id)?.messages.length).toBe(1);
+  });
 });

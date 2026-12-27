@@ -11,13 +11,16 @@
     "preview": "vite preview --port 4175 --strictPort",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src tests",
-    "test": "vitest run",
+    "test": "vitest run tests/unit tests/integration",
     "test:unit": "vitest run tests/unit",
-    "test:integration": "vitest run tests/integration"
+    "test:integration": "vitest run tests/integration",
+    "test:emulator": "firebase emulators:exec --only firestore --project demo-lensswap-india \"npx vitest run tests/emulator --environment node\""
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",
+    "@firebase/rules-unit-testing": "^6.0.0",
     "eslint": "^9.18.0",
+    "firebase-tools": "^16.0.1",
     "jsdom": "^25.0.1",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.19.0",

@@ -65,8 +65,14 @@ export interface DealMessage {
 }
 
 export interface DealTimelineEvent {
+  id?: string;
   at: string;
   actor: string;
+  actorId?: string;
+  actorRole?: 'buyer' | 'seller';
+  type?: 'created' | 'checklist_updated' | 'status_changed' | 'cancelled' | 'disputed' | 'anonymized';
+  fromStatus?: DealStatus | null;
+  toStatus?: DealStatus;
   note: string;
 }
 
@@ -77,6 +83,9 @@ export interface ExchangeDeal {
   listingTitle: string;
   buyerAlias: string;
   sellerAlias: string;
+  buyerAnonymized?: boolean;
+  sellerAnonymized?: boolean;
+  lastEventId?: string;
   city: string;
   salePriceInr: number;
   retailPriceInr: number;
@@ -110,6 +119,8 @@ export interface MatchResult {
   deltaLeftAxis: number;
   deltaPd: number | null;
   deltaAdd: number | null;
+  missingMeasurements: string[];
+  rxLocked?: boolean;
   explanation: string[];
   medicalWarning: string;
   savingsPct: number;
@@ -209,29 +220,102 @@ export function scorePrescriptionMatch(
   queryAdd: number | null = null,
   tolerance: MatchTolerance = 'standard',
 ): MatchResult {
-  const preset = TOLERANCE_PRESETS[tolerance];
-  const drSph = Math.abs(queryRight.sph - listing.rightEye.sph);
-  const dlSph = Math.abs(queryLeft.sph - listing.leftEye.sph);
-  const drCyl = Math.abs(queryRight.cyl - listing.rightEye.cyl);
-  const dlCyl = Math.abs(queryLeft.cyl - listing.leftEye.cyl);
-  const drAxis =
-    listing.rightEye.cyl === 0 && queryRight.cyl === 0
-      ? 0
-      : Math.min(Math.abs(queryRight.axis - listing.rightEye.axis), 180 - Math.abs(queryRight.axis - listing.rightEye.axis));
-  const dlAxis =
-    listing.leftEye.cyl === 0 && queryLeft.cyl === 0
-      ? 0
-      : Math.min(Math.abs(queryLeft.axis - listing.leftEye.axis), 180 - Math.abs(queryLeft.axis - listing.leftEye.axis));
-  const deltaPd = queryPd !== null && listing.pdMm !== null ? Math.abs(queryPd - listing.pdMm) : null;
-  const deltaAdd =
-    queryAdd !== null && listing.addPower !== null
-      ? Math.round(Math.abs(queryAdd - listing.addPower) * 100) / 100
-      : queryAdd !== null && listing.addPower === null
-        ? Math.round(Math.abs(queryAdd) * 100) / 100
-        : queryAdd === null && listing.addPower !== null
-          ? Math.round(Math.abs(listing.addPower) * 100) / 100
-          : null;
+  const savingsPct =
+    listing.retailPriceInr > 0
+      ? Math.max(0, Math.round(((listing.retailPriceInr - listing.askingPriceInr) / listing.retailPriceInr) * 100))
+      : 0;
+  const medicalWarning =
+    'Informational comparison only — not medical approval or clinical suitability. Verify lenses, PD, and fit with a licensed optometrist before daily wear.';
 
+  if (listing.rxLocked) {
+    const summaryParts = [
+      listing.rxCategory ? `Type: ${listing.rxCategory}` : null,
+      listing.rxStrengthBand ? `Strength band: ${listing.rxStrengthBand}` : null,
+      typeof listing.hasAstigmatism === 'boolean' ? `Astigmatism: ${listing.hasAstigmatism ? 'Yes' : 'No'}` : null,
+      typeof listing.hasAdd === 'boolean' ? `Reading ADD: ${listing.hasAdd ? 'Yes' : 'No'}` : null,
+    ].filter(Boolean);
+    return {
+      listing,
+      score: 0,
+      tier: 'Frame Reuse',
+      toleranceUsed: tolerance,
+      deltaRightSph: 0,
+      deltaLeftSph: 0,
+      deltaRightCyl: 0,
+      deltaLeftCyl: 0,
+      deltaRightAxis: 0,
+      deltaLeftAxis: 0,
+      deltaPd: null,
+      deltaAdd: null,
+      missingMeasurements: ['Exact R/L Rx (locked until seller accepts Optometrist Check)'],
+      rxLocked: true,
+      explanation: [
+        summaryParts.length > 0
+          ? `Coarse public summary — ${summaryParts.join(' · ')}.`
+          : 'Exact prescription is hidden for seller privacy.',
+        'Exact SPH/CYL/AXIS/PD/ADD comparison unlocks only after the seller moves your exchange request to Optometrist Check.',
+      ],
+      medicalWarning,
+      savingsPct,
+    };
+  }
+
+  if (listing.condition === 'Frame Only') {
+    return {
+      listing,
+      score: 0,
+      tier: 'Frame Reuse',
+      toleranceUsed: tolerance,
+      deltaRightSph: 0,
+      deltaLeftSph: 0,
+      deltaRightCyl: 0,
+      deltaLeftCyl: 0,
+      deltaRightAxis: 0,
+      deltaLeftAxis: 0,
+      deltaPd: null,
+      deltaAdd: null,
+      missingMeasurements: [],
+      explanation: ['Frame Only listing: no prescription lenses included; listed for reusable frame fitting.'],
+      medicalWarning,
+      savingsPct,
+    };
+  }
+
+  const preset = TOLERANCE_PRESETS[tolerance];
+  const closeMaxSph = Math.max(0.5, preset.maxSph);
+  const closeMaxCyl = Math.max(0.5, preset.maxCyl);
+  const closeMaxAxis = Math.max(20, preset.maxAxis);
+  const closeMaxPd = Math.max(3.0, preset.maxPd);
+  const closeMaxAdd = 0.25;
+
+  const drSph = Math.round(Math.abs(queryRight.sph - listing.rightEye.sph) * 100) / 100;
+  const dlSph = Math.round(Math.abs(queryLeft.sph - listing.leftEye.sph) * 100) / 100;
+  const drCyl = Math.round(Math.abs(queryRight.cyl - listing.rightEye.cyl) * 100) / 100;
+  const dlCyl = Math.round(Math.abs(queryLeft.cyl - listing.leftEye.cyl) * 100) / 100;
+
+  // In optics, axis is undefined/arbitrary when cylinder power is 0.00 on EITHER side.
+  const rightAxisApplicable = queryRight.cyl !== 0 && listing.rightEye.cyl !== 0;
+  const leftAxisApplicable = queryLeft.cyl !== 0 && listing.leftEye.cyl !== 0;
+  const drAxis = rightAxisApplicable
+    ? Math.round(Math.min(Math.abs(queryRight.axis - listing.rightEye.axis), 180 - Math.abs(queryRight.axis - listing.rightEye.axis)))
+    : 0;
+  const dlAxis = leftAxisApplicable
+    ? Math.round(Math.min(Math.abs(queryLeft.axis - listing.leftEye.axis), 180 - Math.abs(queryLeft.axis - listing.leftEye.axis)))
+    : 0;
+
+  const missingMeasurements: string[] = [];
+  if (queryPd === null) missingMeasurements.push('Your PD');
+  if (listing.pdMm === null) missingMeasurements.push('Listing PD');
+
+  const deltaPd =
+    queryPd !== null && listing.pdMm !== null ? Math.round(Math.abs(queryPd - listing.pdMm) * 10) / 10 : null;
+
+  const qAddNorm = queryAdd ?? 0;
+  const lAddNorm = listing.addPower ?? 0;
+  const deltaAdd =
+    queryAdd === null && listing.addPower === null ? null : Math.round(Math.abs(qAddNorm - lAddNorm) * 100) / 100;
+
+  // Heuristic display score ONLY — classification tier below is strictly rule-based and independent of score.
   const addPenalty = deltaAdd !== null && deltaAdd > 0 ? deltaAdd * 18 : 0;
   const penalty =
     (drSph + dlSph) * 30 +
@@ -242,71 +326,79 @@ export function scorePrescriptionMatch(
   const rawScore = Math.max(0, Math.min(100, Math.round(100 - penalty)));
 
   const explanation: string[] = [];
-  if (listing.condition === 'Frame Only') {
-    explanation.push('Frame Only listing: no prescription lenses included; scored for frame reuse.');
+  explanation.push(
+    `R eye ΔSPH ${drSph.toFixed(2)}, ΔCYL ${drCyl.toFixed(2)}, ΔAXIS ${rightAxisApplicable ? `${drAxis}°` : 'N/A (0 CYL)'} · L eye ΔSPH ${dlSph.toFixed(2)}, ΔCYL ${dlCyl.toFixed(2)}, ΔAXIS ${leftAxisApplicable ? `${dlAxis}°` : 'N/A (0 CYL)'}`,
+  );
+  if (!rightAxisApplicable && queryRight.cyl !== listing.rightEye.cyl) {
+    explanation.push('Right eye: one side has 0.00 CYL (spherical), so axis comparison is not applicable; compare CYL difference instead.');
+  }
+  if (!leftAxisApplicable && queryLeft.cyl !== listing.leftEye.cyl) {
+    explanation.push('Left eye: one side has 0.00 CYL (spherical), so axis comparison is not applicable; compare CYL difference instead.');
+  }
+  if (deltaPd !== null) {
+    explanation.push(`PD difference: ${deltaPd.toFixed(1)} mm (${preset.label} limit ±${preset.maxPd.toFixed(1)} mm; Close Fit cap ±${closeMaxPd.toFixed(1)} mm).`);
   } else {
+    explanation.push(`Missing measurement (${missingMeasurements.join(', ')}) — cannot classify as Exact Match until PD is measured on both sides.`);
+  }
+  if (deltaAdd !== null && deltaAdd > 0) {
     explanation.push(
-      `R eye ΔSPH ${drSph.toFixed(2)}, ΔCYL ${drCyl.toFixed(2)}, ΔAXIS ${Math.round(drAxis)}° · L eye ΔSPH ${dlSph.toFixed(2)}, ΔCYL ${dlCyl.toFixed(2)}, ΔAXIS ${Math.round(dlAxis)}°`,
+      `Reading ADD mismatch: Δ${deltaAdd.toFixed(2)} D (listed ${listing.addPower !== null ? formatDiopter(listing.addPower) : 'none'} vs yours ${queryAdd !== null ? formatDiopter(queryAdd) : 'none'}; Close Fit cap ±${closeMaxAdd.toFixed(2)} D).`,
     );
-    if (deltaPd !== null) {
-      explanation.push(`PD difference: ${deltaPd.toFixed(1)} mm (preset limit ±${preset.maxPd.toFixed(1)} mm).`);
-    } else {
-      explanation.push('PD not provided on both sides — measure PD before wearing.');
-    }
-    if (deltaAdd !== null && deltaAdd > 0) {
-      explanation.push(`Reading ADD mismatch: Δ${deltaAdd.toFixed(2)} D (listed ${listing.addPower !== null ? formatDiopter(listing.addPower) : 'none'} vs yours ${queryAdd !== null ? formatDiopter(queryAdd) : 'none'}).`);
-    }
   }
 
-  let tier: MatchResult['tier'] = 'Frame Reuse';
-  const addOk = deltaAdd === null || deltaAdd === 0;
-  if (
-    listing.condition !== 'Frame Only' &&
+  const addExactOk = deltaAdd === null || deltaAdd === 0;
+  const exactEligible =
     drSph <= preset.maxSph &&
     dlSph <= preset.maxSph &&
     drCyl <= preset.maxCyl &&
     dlCyl <= preset.maxCyl &&
     drAxis <= preset.maxAxis &&
     dlAxis <= preset.maxAxis &&
-    (deltaPd === null || deltaPd <= preset.maxPd) &&
-    addOk
-  ) {
-    tier = 'Exact Match';
-    explanation.push(`Within ${preset.label} tolerance preset (${preset.detail})`);
-  } else if (
-    listing.condition !== 'Frame Only' &&
-    drSph <= Math.max(0.5, preset.maxSph) &&
-    dlSph <= Math.max(0.5, preset.maxSph) &&
-    drCyl <= Math.max(0.5, preset.maxCyl) &&
-    dlCyl <= Math.max(0.5, preset.maxCyl)
-  ) {
-    tier = 'Close Fit';
-    explanation.push(`Close optical range, outside ${preset.label} exact limits — verify comfort or fit new lenses.`);
-  } else if (listing.condition !== 'Frame Only') {
-    explanation.push('Outside lens tolerance — recommended for Frame Reuse (fit fresh lenses locally).');
-  }
+    deltaPd !== null &&
+    deltaPd <= preset.maxPd &&
+    addExactOk;
 
-  const savingsPct =
-    listing.retailPriceInr > 0
-      ? Math.max(0, Math.round(((listing.retailPriceInr - listing.askingPriceInr) / listing.retailPriceInr) * 100))
-      : 0;
+  const closeDisqualifiers: string[] = [];
+  if (drSph > closeMaxSph) closeDisqualifiers.push(`R ΔSPH ${drSph.toFixed(2)} > ±${closeMaxSph.toFixed(2)}`);
+  if (dlSph > closeMaxSph) closeDisqualifiers.push(`L ΔSPH ${dlSph.toFixed(2)} > ±${closeMaxSph.toFixed(2)}`);
+  if (drCyl > closeMaxCyl) closeDisqualifiers.push(`R ΔCYL ${drCyl.toFixed(2)} > ±${closeMaxCyl.toFixed(2)}`);
+  if (dlCyl > closeMaxCyl) closeDisqualifiers.push(`L ΔCYL ${dlCyl.toFixed(2)} > ±${closeMaxCyl.toFixed(2)}`);
+  if (rightAxisApplicable && drAxis > closeMaxAxis) closeDisqualifiers.push(`R ΔAXIS ${drAxis}° > ±${closeMaxAxis}°`);
+  if (leftAxisApplicable && dlAxis > closeMaxAxis) closeDisqualifiers.push(`L ΔAXIS ${dlAxis}° > ±${closeMaxAxis}°`);
+  if (deltaPd !== null && deltaPd > closeMaxPd) closeDisqualifiers.push(`ΔPD ${deltaPd.toFixed(1)} mm > ±${closeMaxPd.toFixed(1)} mm`);
+  if (deltaAdd !== null && deltaAdd > closeMaxAdd) closeDisqualifiers.push(`ΔADD ${deltaAdd.toFixed(2)} D > ±${closeMaxAdd.toFixed(2)} D`);
+
+  let tier: MatchResult['tier'] = 'Frame Reuse';
+  if (exactEligible) {
+    tier = 'Exact Match';
+    explanation.push(`Within ${preset.label} comparison limits (${preset.detail}) — informational only.`);
+  } else if (closeDisqualifiers.length === 0) {
+    tier = 'Close Fit';
+    if (deltaPd === null) {
+      explanation.push('Capped at Close Fit because PD is missing on one or both sides.');
+    } else {
+      explanation.push(`Within Close Fit caps, outside ${preset.label} exact limits — verify comfort or fit new lenses.`);
+    }
+  } else {
+    explanation.push(`Outside Close Fit limits (${closeDisqualifiers.join('; ')}) — recommended for Frame Reuse (fit fresh lenses locally).`);
+  }
 
   return {
     listing,
-    score: listing.condition === 'Frame Only' ? Math.min(rawScore, 60) : rawScore,
+    score: rawScore,
     tier,
     toleranceUsed: tolerance,
-    deltaRightSph: Math.round(drSph * 100) / 100,
-    deltaLeftSph: Math.round(dlSph * 100) / 100,
-    deltaRightCyl: Math.round(drCyl * 100) / 100,
-    deltaLeftCyl: Math.round(dlCyl * 100) / 100,
-    deltaRightAxis: Math.round(drAxis),
-    deltaLeftAxis: Math.round(dlAxis),
-    deltaPd: deltaPd !== null ? Math.round(deltaPd * 10) / 10 : null,
+    deltaRightSph: drSph,
+    deltaLeftSph: dlSph,
+    deltaRightCyl: drCyl,
+    deltaLeftCyl: dlCyl,
+    deltaRightAxis: drAxis,
+    deltaLeftAxis: dlAxis,
+    deltaPd,
     deltaAdd,
+    missingMeasurements,
     explanation,
-    medicalWarning:
-      'Informational score only — not medical approval. Verify lenses, PD, and fit with a licensed optometrist before daily wear.',
+    medicalWarning,
     savingsPct,
   };
 }
@@ -615,6 +707,11 @@ export function addDealMessage(
   senderAlias: string,
   rawText: string,
 ): { state: AppState; error?: string } {
+  const target = state.deals.find((d) => d.id === dealId);
+  if (!target) return { state, error: 'Exchange not found.' };
+  if (target.status === 'cancelled' || target.status === 'completed') {
+    return { state, error: 'This exchange is closed — new messages are disabled.' };
+  }
   const text = sanitizeText(rawText, 300);
   if (text.length < 2) return { state, error: 'Message must be at least 2 characters.' };
   const sender = sanitizeText(senderAlias, 40).replace(/^@/, '') || 'user';
