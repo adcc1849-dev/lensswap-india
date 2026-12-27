@@ -57,6 +57,7 @@ export interface DealMessage {
   senderAlias: string;
   text: string;
   createdAt: string;
+  senderId?: string;
 }
 
 export interface ExchangeDeal {
@@ -78,6 +79,9 @@ export interface ExchangeDeal {
   status: DealStatus;
   checklist: OptometristChecklist;
   messages: DealMessage[];
+  buyerId?: string;
+  sellerId?: string;
+  isCloud?: boolean;
 }
 
 export interface MatchResult {

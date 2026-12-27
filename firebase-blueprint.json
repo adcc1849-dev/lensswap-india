@@ -1,0 +1,195 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Non-PII owner-only marketplace profile for display aliases.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID", "maxLength": 128 },
+        "displayName": { "type": "string", "description": "Public display name", "maxLength": 80 },
+        "handle": { "type": "string", "description": "Marketplace handle", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Firestore timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Firestore timestamp" }
+      },
+      "required": ["uid", "displayName", "handle", "createdAt", "updatedAt"]
+    },
+    "Listing": {
+      "title": "Glasses Listing",
+      "description": "Prescription eyeglasses or frame-reuse listing shared by a signed-in seller.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 80 },
+        "sellerAlias": { "type": "string", "maxLength": 40 },
+        "city": { "type": "string", "maxLength": 50 },
+        "rightEye": { "type": "object", "description": "{ sph, cyl, axis }" },
+        "leftEye": { "type": "object", "description": "{ sph, cyl, axis }" },
+        "pdMm": { "type": ["number", "null"] },
+        "addPower": { "type": ["number", "null"] },
+        "condition": { "type": "string", "enum": ["Like New", "Gently Used", "Good", "Frame Only"] },
+        "frameSize": { "type": "string", "enum": ["Small", "Medium", "Large"] },
+        "frameStyle": { "type": "string", "enum": ["Rectangle", "Round", "Wayfarer", "Aviator", "Cat-Eye", "Rimless"] },
+        "retailPriceInr": { "type": "number", "minimum": 100, "maximum": 100000 },
+        "askingPriceInr": { "type": "number", "minimum": 100, "maximum": 100000 },
+        "photoDataUrl": { "type": ["string", "null"], "maxLength": 600000 },
+        "notes": { "type": "string", "maxLength": 240 },
+        "sold": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "sellerAlias",
+        "city",
+        "rightEye",
+        "leftEye",
+        "pdMm",
+        "addPower",
+        "condition",
+        "frameSize",
+        "frameStyle",
+        "retailPriceInr",
+        "askingPriceInr",
+        "photoDataUrl",
+        "notes",
+        "sold",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BuyerAlert": {
+      "title": "Buyer Alert",
+      "description": "Private prescription alert rule owned by a single buyer.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "label": { "type": "string", "maxLength": 60 },
+        "rightEye": { "type": "object" },
+        "leftEye": { "type": "object" },
+        "pdMm": { "type": ["number", "null"] },
+        "preferredSize": { "type": "string", "enum": ["Any", "Small", "Medium", "Large"] },
+        "maxBudgetInr": { "type": "number", "minimum": 100, "maximum": 100000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "label",
+        "rightEye",
+        "leftEye",
+        "pdMm",
+        "preferredSize",
+        "maxBudgetInr",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExchangeDeal": {
+      "title": "Exchange Deal",
+      "description": "Two-party eyewear exchange record shared strictly between buyerId and sellerId.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "listingId": { "type": "string", "maxLength": 64 },
+        "listingTitle": { "type": "string", "maxLength": 80 },
+        "buyerId": { "type": "string", "maxLength": 128 },
+        "sellerId": { "type": "string", "maxLength": 128 },
+        "buyerAlias": { "type": "string", "maxLength": 40 },
+        "sellerAlias": { "type": "string", "maxLength": 40 },
+        "city": { "type": "string", "maxLength": 50 },
+        "salePriceInr": { "type": "number", "minimum": 100, "maximum": 100000 },
+        "retailPriceInr": { "type": "number", "minimum": 100, "maximum": 100000 },
+        "shippingMethod": { "type": "string", "enum": ["optometrist_pickup", "insured_courier"] },
+        "shippingCostInr": { "type": "number", "enum": [0, 99] },
+        "totalBuyerPaysInr": { "type": "number", "minimum": 100, "maximum": 100099 },
+        "platformCutInr": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "sellerPayoutInr": { "type": "number", "minimum": 0, "maximum": 100000 },
+        "matchTier": { "type": "string", "enum": ["Exact Match", "Close Fit", "Frame Reuse"] },
+        "status": {
+          "type": "string",
+          "enum": ["requested", "optometrist_check", "confirmed", "shipped_ready", "completed", "cancelled"]
+        },
+        "checklist": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "listingId",
+        "listingTitle",
+        "buyerId",
+        "sellerId",
+        "buyerAlias",
+        "sellerAlias",
+        "city",
+        "salePriceInr",
+        "retailPriceInr",
+        "shippingMethod",
+        "shippingCostInr",
+        "totalBuyerPaysInr",
+        "platformCutInr",
+        "sellerPayoutInr",
+        "matchTier",
+        "status",
+        "checklist",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DealMessage": {
+      "title": "Deal Message",
+      "description": "Immutable chat message between buyerId and sellerId of a deal.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "senderId": { "type": "string", "maxLength": 128 },
+        "senderAlias": { "type": "string", "maxLength": 40 },
+        "text": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "senderId", "senderAlias", "text", "createdAt"]
+    },
+    "Wishlist": {
+      "title": "Wishlist",
+      "description": "Private list of saved listing IDs owned by one user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "listingIds": { "type": "array", "maxItems": 100 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "listingIds", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "Owner-only non-PII marketplace profile."
+    },
+    "/listings/{listingId}": {
+      "schema": "Listing",
+      "description": "Shared eyewear listings readable by signed-in users; editable/deletable only by ownerId."
+    },
+    "/alerts/{alertId}": {
+      "schema": "BuyerAlert",
+      "description": "Private buyer prescription alerts scoped strictly to ownerId."
+    },
+    "/deals/{dealId}": {
+      "schema": "ExchangeDeal",
+      "description": "Two-party exchange deals scoped strictly to buyerId and sellerId."
+    },
+    "/deals/{dealId}/messages/{messageId}": {
+      "schema": "DealMessage",
+      "description": "Immutable message thread accessible strictly to deal buyerId and sellerId."
+    },
+    "/wishlists/{userId}": {
+      "schema": "Wishlist",
+      "description": "Private saved listing IDs scoped strictly to owner uid."
+    }
+  }
+}

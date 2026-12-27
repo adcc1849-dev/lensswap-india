@@ -33,6 +33,8 @@ import {
   updateListing,
 } from './core/state';
 import { loadState, resetStorage, saveState, serializeState, validateImportedState } from './core/storage';
+import type { User } from 'firebase/auth';
+import type { Unsubscribe } from 'firebase/firestore';
 import {
   CONDITIONS,
   EyePower,
@@ -44,10 +46,39 @@ import {
   sanitizeText,
   validateSafeImageDataUrl,
 } from './core/validation';
+import {
+  createDealCloud,
+  deleteAlertCloud,
+  deleteListingCloud,
+  ensureUserProfile,
+  normalizeHandle,
+  saveAlertCloud,
+  saveListingCloud,
+  saveWishlistCloud,
+  sendDealMessageCloud,
+  signInWithGoogle,
+  signOutUser,
+  subscribeAlerts,
+  subscribeDealMessages,
+  subscribeDeals,
+  subscribeListings,
+  subscribeWishlist,
+  updateDealCloud,
+  watchAuth,
+} from './firebase';
 
 type ViewTab = 'match' | 'list' | 'deals' | 'alerts' | 'optometrists';
 
 let state: AppState = loadState();
+let localBaselineListings: GlassesListing[] = state.listings.filter((l) => !l.isCloud);
+let cloudListings: GlassesListing[] = [];
+let cloudUser: User | null = null;
+let cloudAuthError = '';
+let cloudAuthStandaloneUrl: string | undefined;
+let cloudSyncError = '';
+let unsubCloud: Unsubscribe[] = [];
+let unsubDealMessages: Unsubscribe | null = null;
+let subscribedDealId: string | null = null;
 let activeTab: ViewTab = 'match';
 
 // Matcher query & filter state
@@ -108,7 +139,133 @@ function applyTheme(): void {
 }
 
 function persist(): void {
-  saveState(state);
+  const localOnly: AppState = {
+    ...state,
+    listings: state.listings.filter((l) => !l.isCloud),
+    alerts: state.alerts.filter((a) => !a.isCloud),
+    deals: state.deals.filter((d) => !d.isCloud),
+  };
+  localBaselineListings = localOnly.listings;
+  saveState(localOnly);
+}
+
+function mergeListings(): void {
+  const cloudIds = new Set(cloudListings.map((l) => l.id));
+  state = {
+    ...state,
+    listings: [...cloudListings, ...localBaselineListings.filter((l) => !cloudIds.has(l.id))],
+  };
+}
+
+function clearCloudSubscriptions(): void {
+  for (const u of unsubCloud) u();
+  unsubCloud = [];
+  unsubDealMessages?.();
+  unsubDealMessages = null;
+  subscribedDealId = null;
+  cloudListings = [];
+}
+
+function attachDealMessagesSub(dealId: string | null): void {
+  if (dealId === subscribedDealId) return;
+  unsubDealMessages?.();
+  unsubDealMessages = null;
+  subscribedDealId = dealId;
+  if (!dealId || !cloudUser) return;
+  const deal = state.deals.find((d) => d.id === dealId);
+  if (!deal?.isCloud) return;
+  unsubDealMessages = subscribeDealMessages(
+    dealId,
+    (messages) => {
+      state = {
+        ...state,
+        deals: state.deals.map((d) => (d.id === dealId ? { ...d, messages } : d)),
+      };
+      render();
+    },
+    (msg) => {
+      cloudSyncError = msg;
+      render();
+    },
+  );
+}
+
+async function handleCloudSignIn(): Promise<void> {
+  cloudAuthError = '';
+  cloudAuthStandaloneUrl = undefined;
+  const res = await signInWithGoogle();
+  if (res.error) {
+    cloudAuthError = res.error;
+    cloudAuthStandaloneUrl = res.standaloneUrl;
+    render();
+    return;
+  }
+  if (res.user) {
+    showToast(`Signed in as ${res.user.displayName || 'Google user'} (Cloud Live).`);
+  }
+}
+
+function startCloudSubscriptions(user: User): void {
+  clearCloudSubscriptions();
+  cloudSyncError = '';
+  void ensureUserProfile(user, state.activeHandle)
+    .then((handle) => {
+      state = { ...state, activeHandle: handle };
+      if (!editingListingId) lstSeller = handle;
+      render();
+    })
+    .catch((err) => {
+      cloudSyncError = err instanceof Error ? err.message : String(err);
+      render();
+    });
+
+  const onErr = (msg: string): void => {
+    cloudSyncError = msg;
+    render();
+  };
+
+  unsubCloud.push(
+    subscribeListings((items) => {
+      cloudListings = items;
+      mergeListings();
+      render();
+    }, onErr),
+    subscribeAlerts(
+      user.uid,
+      (cloudAlerts) => {
+        const localAlerts = loadState().alerts.filter((a) => !a.isCloud);
+        state = { ...state, alerts: [...cloudAlerts, ...localAlerts] };
+        render();
+      },
+      onErr,
+    ),
+    subscribeDeals(
+      user.uid,
+      (cloudDeals) => {
+        const existingMsgs = new Map(state.deals.map((d) => [d.id, d.messages]));
+        const localDeals = loadState().deals.filter((d) => !d.isCloud);
+        state = {
+          ...state,
+          deals: [
+            ...cloudDeals.map((d) => ({ ...d, messages: existingMsgs.get(d.id) ?? [] })),
+            ...localDeals,
+          ],
+        };
+        if (activeDealId) attachDealMessagesSub(activeDealId);
+        render();
+      },
+      onErr,
+    ),
+    subscribeWishlist(
+      user.uid,
+      (ids) => {
+        const merged = Array.from(new Set([...ids, ...state.wishlistIds.filter((id) => !id.startsWith('LS-C'))]));
+        state = { ...state, wishlistIds: ids.length > 0 ? ids : merged };
+        render();
+      },
+      onErr,
+    ),
+  );
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -302,12 +459,49 @@ function buildHeader(): HTMLElement {
     title: 'Your local browser demo alias (no password required)',
   });
   handleInp.addEventListener('change', () => {
-    const clean = sanitizeText(handleInp.value, 28).replace(/^@/, '') || 'ananya_ind';
+    const clean = cloudUser
+      ? normalizeHandle(handleInp.value)
+      : sanitizeText(handleInp.value, 28).replace(/^@/, '') || 'ananya_ind';
     state = { ...state, activeHandle: clean };
     if (!editingListingId) lstSeller = clean;
     persist();
+    if (cloudUser) {
+      void ensureUserProfile(cloudUser, clean).catch((err) => {
+        cloudSyncError = err instanceof Error ? err.message : String(err);
+        render();
+      });
+    }
     showToast(`Workspace alias set to @${clean}`);
     render();
+  });
+
+  const authBtn = cloudUser
+    ? el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-sm',
+          'data-testid': 'google-signout-btn',
+          'aria-label': 'Sign out of Google account',
+        },
+        'Sign out',
+      )
+    : el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-primary btn-sm',
+          'data-testid': 'google-signin-btn',
+          'aria-label': 'Sign in with Google for cloud sync',
+        },
+        'Sign in with Google',
+      );
+  authBtn.addEventListener('click', () => {
+    if (cloudUser) {
+      void signOutUser().then(() => showToast('Signed out. Viewing local preview.'));
+    } else {
+      void handleCloudSignIn();
+    }
   });
 
   const themeBtn = el(
@@ -341,6 +535,8 @@ function buildHeader(): HTMLElement {
       { class: 'nav-actions' },
       tabsNav,
       el('label', { class: 'handle-pill', for: 'workspace-handle-inp' }, '@', handleInp),
+      cloudUser ? el('span', { class: 'badge badge-success', 'data-testid': 'cloud-status-badge' }, 'Cloud Live') : null,
+      authBtn,
       themeBtn,
     ),
   );
@@ -409,6 +605,12 @@ function buildMatchCard(m: MatchResult): HTMLElement {
   wishBtn.addEventListener('click', () => {
     state = toggleWishlist(state, l.id);
     persist();
+    if (cloudUser) {
+      void saveWishlistCloud(cloudUser.uid, state.wishlistIds).catch((err) => {
+        cloudSyncError = err instanceof Error ? err.message : String(err);
+        render();
+      });
+    }
     render();
   });
 
@@ -437,6 +639,7 @@ function buildMatchCard(m: MatchResult): HTMLElement {
     el(
       'div',
       { class: 'nav-actions' },
+      l.isCloud ? el('span', { class: 'badge badge-success' }, 'Cloud') : el('span', { class: 'badge' }, 'Sample'),
       el('span', { class: 'badge badge-accent' }, l.condition),
       el('span', { class: 'badge' }, `Frame: ${l.frameSize}`),
       l.pdMm !== null ? el('span', { class: 'badge' }, `PD ${l.pdMm}mm`) : null,
@@ -856,17 +1059,34 @@ function buildListView(): HTMLElement {
       notes: lstNotes,
     };
     if (editingListingId) {
+      const existing = state.listings.find((l) => l.id === editingListingId);
       const upd = updateListing(state, editingListingId, payload);
       if (upd.error) {
         formError = upd.error;
         render();
         return;
       }
-      state = upd.state;
-      persist();
+      const updatedListing = upd.state.listings.find((l) => l.id === editingListingId);
+      if (cloudUser && existing?.isCloud && updatedListing) {
+        if (updatedListing.photoDataUrl && updatedListing.photoDataUrl.length > 600_000) {
+          formError = 'Photo is too large for cloud sync (max ~450 KB compressed image). Please remove or resize it.';
+          render();
+          return;
+        }
+        state = upd.state;
+        void saveListingCloud({ ...updatedListing, ownerId: existing.ownerId ?? cloudUser.uid, isCloud: true }, false)
+          .then(() => showToast('Cloud listing updated.'))
+          .catch((err) => {
+            cloudSyncError = err instanceof Error ? err.message : String(err);
+            render();
+          });
+      } else {
+        state = upd.state;
+        persist();
+        showToast('Listing updated.');
+      }
       resetListingForm();
       activeTab = 'match';
-      showToast('Listing updated.');
       render();
       return;
     }
@@ -877,14 +1097,35 @@ function buildListView(): HTMLElement {
       render();
       return;
     }
-    state = res.state;
-    persist();
+    if (cloudUser) {
+      if (res.listing.photoDataUrl && res.listing.photoDataUrl.length > 600_000) {
+        formError = 'Photo is too large for cloud sync (max ~450 KB compressed image). Please remove or resize it.';
+        render();
+        return;
+      }
+      const cloudItem: GlassesListing = {
+        ...res.listing,
+        ownerId: cloudUser.uid,
+        isCloud: true,
+      };
+      void saveListingCloud(cloudItem, true)
+        .then(() => {
+          showToast(`Published "${cloudItem.title}" to Cloud Live.`);
+        })
+        .catch((err) => {
+          cloudSyncError = err instanceof Error ? err.message : String(err);
+          render();
+        });
+    } else {
+      state = res.state;
+      persist();
+    }
     if (res.matchedAlerts.length > 0) {
       lastMatchBanner = `Someone needs this pair! Matched ${res.matchedAlerts.length} saved alert(s) including "${res.matchedAlerts[0].label}".`;
       showToast('MATCH FOUND — someone needs this pair!');
     } else {
       lastMatchBanner = '';
-      showToast(`Listed "${res.listing.title}".`);
+      if (!cloudUser) showToast(`Listed "${res.listing.title}". Sign in with Google to publish cross-device.`);
     }
     resetListingForm();
     render();
@@ -951,24 +1192,59 @@ function buildDealsView(): HTMLElement {
       openBtn.addEventListener('click', () => {
         activeDealId = d.id;
         dealChatDraft = '';
+        attachDealMessagesSub(d.id);
         render();
       });
 
       const actions = el('div', { class: 'nav-actions' }, openBtn);
       if (d.status !== 'completed' && d.status !== 'cancelled') {
-        const adv = el('button', { type: 'button', class: 'btn btn-success btn-sm', 'data-testid': `advance-${d.id}` }, 'Advance Step');
-        adv.addEventListener('click', () => {
-          state = advanceDealStatus(state, d.id);
-          persist();
-          render();
-        });
-        const cancel = el('button', { type: 'button', class: 'btn btn-danger btn-sm' }, 'Cancel');
-        cancel.addEventListener('click', () => {
-          state = cancelDeal(state, d.id);
-          persist();
-          render();
-        });
-        actions.append(adv, cancel);
+        const isCloud = Boolean(d.isCloud);
+        const isSeller = !isCloud || (Boolean(cloudUser) && d.sellerId === cloudUser?.uid);
+        const isBuyer = !isCloud || (Boolean(cloudUser) && d.buyerId === cloudUser?.uid);
+        const canAdvance =
+          !isCloud ||
+          (isSeller && (d.status === 'requested' || d.status === 'optometrist_check' || d.status === 'confirmed')) ||
+          (isBuyer && d.status === 'shipped_ready');
+        const canCancel =
+          !isCloud ||
+          ((d.status === 'requested' || d.status === 'optometrist_check' || d.status === 'confirmed') && (isBuyer || isSeller)) ||
+          (d.status === 'shipped_ready' && isSeller);
+
+        if (canAdvance) {
+          const advLabel = isCloud && d.status === 'shipped_ready' ? 'Confirm Receipt' : 'Advance Step';
+          const adv = el('button', { type: 'button', class: 'btn btn-success btn-sm', 'data-testid': `advance-${d.id}` }, advLabel);
+          adv.addEventListener('click', () => {
+            const nextState = advanceDealStatus(state, d.id);
+            const nextDeal = nextState.deals.find((x) => x.id === d.id);
+            if (cloudUser && d.isCloud && nextDeal) {
+              void updateDealCloud(d.id, { status: nextDeal.status }).catch((err) => {
+                cloudSyncError = err instanceof Error ? err.message : String(err);
+                render();
+              });
+            } else {
+              state = nextState;
+              persist();
+              render();
+            }
+          });
+          actions.append(adv);
+        }
+        if (canCancel) {
+          const cancel = el('button', { type: 'button', class: 'btn btn-danger btn-sm' }, 'Cancel');
+          cancel.addEventListener('click', () => {
+            if (cloudUser && d.isCloud) {
+              void updateDealCloud(d.id, { status: 'cancelled' }).catch((err) => {
+                cloudSyncError = err instanceof Error ? err.message : String(err);
+                render();
+              });
+            } else {
+              state = cancelDeal(state, d.id);
+              persist();
+              render();
+            }
+          });
+          actions.append(cancel);
+        }
       }
 
       const idx = DEAL_FLOW.indexOf(d.status);
@@ -987,7 +1263,7 @@ function buildDealsView(): HTMLElement {
             'div',
             { class: 'listing-top' },
             el('div', {}, el('strong', {}, `${d.id} · ${d.listingTitle}`), el('div', { style: 'font-size:0.78rem;color:var(--text-muted);' }, `Buyer @${d.buyerAlias} ↔ Seller @${d.sellerAlias} · ${d.city}`)),
-            el('span', { class: d.status === 'completed' ? 'badge badge-success' : d.status === 'cancelled' ? 'badge badge-danger' : 'badge badge-accent' }, DEAL_LABELS[d.status]),
+            el('div', { class: 'nav-actions' }, d.isCloud ? el('span', { class: 'badge badge-success' }, 'Cloud') : el('span', { class: 'badge' }, 'Sample'), el('span', { class: d.status === 'completed' ? 'badge badge-success' : d.status === 'cancelled' ? 'badge badge-danger' : 'badge badge-accent' }, DEAL_LABELS[d.status])),
           ),
           el(
             'div',
@@ -1039,24 +1315,32 @@ function buildAlertsView(): HTMLElement {
   const saveAlertBtn = el('button', { type: 'button', class: 'btn btn-primary', style: 'width:100%;' }, 'Save Alert Using Current Matcher Power');
   saveAlertBtn.addEventListener('click', () => {
     const clean = sanitizeText(alertLabel, 50) || `Alert (${formatDiopter(queryRight.sph)} / ${formatDiopter(queryLeft.sph)})`;
-    state = {
-      ...state,
-      alerts: [
-        {
-          id: `ALT-${Date.now().toString(36).slice(-4).toUpperCase()}`,
-          label: clean,
-          rightEye: { ...queryRight },
-          leftEye: { ...queryLeft },
-          pdMm: queryPd,
-          preferredSize: alertSize,
-          maxBudgetInr: Math.max(100, Math.round(alertMaxBudget)),
-        },
-        ...state.alerts,
-      ],
+    const alertId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `ALT-${crypto.randomUUID().slice(0, 12).toUpperCase()}`
+        : `ALT-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+    const newAlert = {
+      id: alertId,
+      label: clean,
+      rightEye: { ...queryRight },
+      leftEye: { ...queryLeft },
+      pdMm: queryPd,
+      preferredSize: alertSize,
+      maxBudgetInr: Math.max(100, Math.round(alertMaxBudget)),
     };
+    if (cloudUser) {
+      void saveAlertCloud({ ...newAlert, ownerId: cloudUser.uid, isCloud: true })
+        .then(() => showToast('Saved cloud prescription match alert.'))
+        .catch((err) => {
+          cloudSyncError = err instanceof Error ? err.message : String(err);
+          render();
+        });
+    } else {
+      state = { ...state, alerts: [newAlert, ...state.alerts] };
+      persist();
+      showToast('Saved prescription match alert.');
+    }
     alertLabel = '';
-    persist();
-    showToast('Saved prescription match alert.');
     render();
   });
 
@@ -1083,16 +1367,23 @@ function buildAlertsView(): HTMLElement {
 
     const delBtn = el('button', { type: 'button', class: 'btn btn-danger btn-sm' }, 'Remove');
     delBtn.addEventListener('click', () => {
-      state = { ...state, alerts: state.alerts.filter((x) => x.id !== a.id) };
-      persist();
-      render();
+      if (cloudUser && a.isCloud) {
+        void deleteAlertCloud(a.id).catch((err) => {
+          cloudSyncError = err instanceof Error ? err.message : String(err);
+          render();
+        });
+      } else {
+        state = { ...state, alerts: state.alerts.filter((x) => x.id !== a.id) };
+        persist();
+        render();
+      }
     });
 
     list.append(
       el(
         'li',
         { class: 'listing-card' },
-        el('div', { class: 'listing-top' }, el('strong', {}, a.label), el('div', { class: 'nav-actions' }, viewBtn, delBtn)),
+        el('div', { class: 'listing-top' }, el('strong', {}, a.label), el('div', { class: 'nav-actions' }, a.isCloud ? el('span', { class: 'badge badge-success' }, 'Cloud') : el('span', { class: 'badge' }, 'Sample'), viewBtn, delBtn)),
         el(
           'div',
           { class: 'nav-actions' },
@@ -1228,16 +1519,53 @@ function buildListingDetailModal(listing: GlassesListing): HTMLElement {
     render();
   });
 
+  const isCloudListing = Boolean(listing.isCloud);
+  const isOwnerListing = !isCloudListing || (Boolean(cloudUser) && listing.ownerId === cloudUser?.uid);
+  const canRequestCloudDeal = !isCloudListing || (Boolean(cloudUser) && listing.ownerId !== cloudUser?.uid);
+
   const dealBtn = el(
     'button',
     { type: 'button', class: 'btn btn-primary', style: 'width:100%;', 'data-testid': 'modal-request-deal-btn' },
-    listing.sold ? 'Already Sold' : `Request Deal · ${formatInr(buyerTotal)}`,
+    listing.sold
+      ? 'Already Sold'
+      : isCloudListing && !cloudUser
+        ? `Sign in to Request Deal · ${formatInr(buyerTotal)}`
+        : isCloudListing && listing.ownerId === cloudUser?.uid
+          ? 'Your Cloud Listing (Buyers can request)'
+          : `Request Deal · ${formatInr(buyerTotal)}`,
   );
-  if (listing.sold) dealBtn.disabled = true;
+  if (listing.sold || (isCloudListing && cloudUser && listing.ownerId === cloudUser.uid)) dealBtn.disabled = true;
   dealBtn.addEventListener('click', () => {
+    if (isCloudListing && !cloudUser) {
+      void handleCloudSignIn();
+      return;
+    }
+    if (!canRequestCloudDeal) return;
     const res = createDeal(state, listing, state.activeHandle, m.tier, detailShipping);
     if (res.error || !res.deal) {
       showToast(res.error ?? 'Could not create deal.');
+      return;
+    }
+    if (isCloudListing && cloudUser && listing.ownerId) {
+      const cloudDeal = {
+        ...res.deal,
+        buyerId: cloudUser.uid,
+        sellerId: listing.ownerId,
+        isCloud: true,
+      };
+      void createDealCloud(cloudDeal)
+        .then(() => {
+          detailListingId = null;
+          activeDealId = cloudDeal.id;
+          activeTab = 'deals';
+          attachDealMessagesSub(cloudDeal.id);
+          showToast(`Cloud deal ${cloudDeal.id} created.`);
+          render();
+        })
+        .catch((err) => {
+          cloudSyncError = err instanceof Error ? err.message : String(err);
+          render();
+        });
       return;
     }
     state = res.state;
@@ -1253,18 +1581,41 @@ function buildListingDetailModal(listing: GlassesListing): HTMLElement {
   editBtn.addEventListener('click', () => startEditingListing(listing));
   const soldBtn = el('button', { type: 'button', class: 'btn btn-sm' }, listing.sold ? 'Relist Pair' : 'Mark Sold');
   soldBtn.addEventListener('click', () => {
-    state = toggleListingSold(state, listing.id);
-    persist();
-    showToast(listing.sold ? 'Relisted pair.' : 'Marked as sold.');
-    render();
+    if (cloudUser && isCloudListing) {
+      void saveListingCloud({ ...listing, sold: !listing.sold }, false)
+        .then(() => showToast(listing.sold ? 'Relisted cloud pair.' : 'Marked cloud pair as sold.'))
+        .catch((err) => {
+          cloudSyncError = err instanceof Error ? err.message : String(err);
+          render();
+        });
+    } else {
+      state = toggleListingSold(state, listing.id);
+      persist();
+      showToast(listing.sold ? 'Relisted pair.' : 'Marked as sold.');
+      render();
+    }
   });
   const delBtn = el('button', { type: 'button', class: 'btn btn-danger btn-sm' }, 'Delete');
   delBtn.addEventListener('click', () => {
-    state = deleteListing(state, listing.id);
-    persist();
-    close();
-    showToast('Listing removed.');
+    if (cloudUser && isCloudListing) {
+      void deleteListingCloud(listing.id)
+        .then(() => {
+          close();
+          showToast('Cloud listing removed.');
+        })
+        .catch((err) => {
+          cloudSyncError = err instanceof Error ? err.message : String(err);
+          render();
+        });
+    } else {
+      state = deleteListing(state, listing.id);
+      persist();
+      close();
+      showToast('Listing removed.');
+    }
   });
+
+  const ownerControls = isOwnerListing ? el('div', { class: 'nav-actions' }, editBtn, soldBtn, delBtn) : null;
 
   const backdrop = el(
     'div',
@@ -1306,7 +1657,7 @@ function buildListingDetailModal(listing: GlassesListing): HTMLElement {
         el('div', { class: 'payout-row', style: 'color:var(--success);font-weight:800;' }, el('span', {}, 'Seller net payout'), el('span', {}, formatInr(cut.sellerPayoutInr))),
       ),
       dealBtn,
-      el('div', { class: 'nav-actions', style: 'margin-top:12px;justify-content:space-between;' }, shareBtn, el('div', { class: 'nav-actions' }, editBtn, soldBtn, delBtn)),
+      el('div', { class: 'nav-actions', style: 'margin-top:12px;justify-content:space-between;' }, shareBtn, ownerControls),
     ),
   );
   backdrop.addEventListener('click', (e) => {
@@ -1322,10 +1673,18 @@ function buildDealWorkspaceModal(dealId: string): HTMLElement | null {
 
   const close = (): void => {
     activeDealId = null;
+    attachDealMessagesSub(null);
     render();
   };
   const closeBtn = el('button', { type: 'button', class: 'btn btn-sm', 'aria-label': 'Close deal workspace' }, 'Close');
   closeBtn.addEventListener('click', close);
+
+  const isCloudDeal = Boolean(deal.isCloud);
+  const canEditChecklist =
+    !isCloudDeal ||
+    (Boolean(cloudUser) &&
+      deal.sellerId === cloudUser?.uid &&
+      (deal.status === 'requested' || deal.status === 'optometrist_check' || deal.status === 'confirmed'));
 
   const checklistEl = el('div', { class: 'checklist' });
   const items: Array<[keyof OptometristChecklist, string]> = [
@@ -1337,18 +1696,36 @@ function buildDealWorkspaceModal(dealId: string): HTMLElement | null {
   for (const [key, label] of items) {
     const cb = el('input', { type: 'checkbox', 'data-testid': `chk-${key}` });
     cb.checked = deal.checklist[key];
+    if (!canEditChecklist) cb.disabled = true;
     cb.addEventListener('change', () => {
-      state = toggleDealChecklistItem(state, deal.id, key);
-      persist();
-      render();
+      if (!canEditChecklist) return;
+      if (cloudUser && deal.isCloud) {
+        const nextChecklist = { ...deal.checklist, [key]: !deal.checklist[key] };
+        void updateDealCloud(deal.id, { checklist: nextChecklist }).catch((err) => {
+          cloudSyncError = err instanceof Error ? err.message : String(err);
+          render();
+        });
+      } else {
+        state = toggleDealChecklistItem(state, deal.id, key);
+        persist();
+        render();
+      }
     });
     checklistEl.append(el('label', { class: 'check-row' }, cb, el('span', {}, label)));
   }
 
   const chatBox = el('div', { class: 'chat-box', 'data-testid': 'deal-chat-box' });
   for (const m of deal.messages) {
+    const roleTag =
+      isCloudDeal && m.senderId
+        ? m.senderId === deal.sellerId
+          ? ' (Seller)'
+          : m.senderId === deal.buyerId
+            ? ' (Buyer)'
+            : ''
+        : '';
     chatBox.append(
-      el('div', { class: 'chat-msg' }, el('div', { class: 'chat-meta' }, `@${m.senderAlias}`), el('div', {}, m.text)),
+      el('div', { class: 'chat-msg' }, el('div', { class: 'chat-meta' }, `@${m.senderAlias}${roleTag}`), el('div', {}, m.text)),
     );
   }
 
@@ -1361,9 +1738,27 @@ function buildDealWorkspaceModal(dealId: string): HTMLElement | null {
   const sendForm = el('form', { style: 'display:flex;gap:8px;margin-bottom:12px;' }, msgInp, el('button', { type: 'submit', class: 'btn btn-primary btn-sm', 'data-testid': 'deal-msg-send' }, 'Send'));
   sendForm.addEventListener('submit', (e) => {
     e.preventDefault();
-    const res = addDealMessage(state, deal.id, state.activeHandle, msgInp.value);
+    const senderAlias =
+      isCloudDeal && cloudUser
+        ? deal.buyerId === cloudUser.uid
+          ? deal.buyerAlias
+          : deal.sellerAlias
+        : state.activeHandle;
+    const res = addDealMessage(state, deal.id, senderAlias, msgInp.value);
     if (res.error) {
       showToast(res.error);
+      return;
+    }
+    const updatedDeal = res.state.deals.find((d) => d.id === deal.id);
+    const newest = updatedDeal?.messages[updatedDeal.messages.length - 1];
+    if (cloudUser && deal.isCloud && newest) {
+      dealChatDraft = '';
+      void sendDealMessageCloud(deal.id, newest)
+        .then(() => render())
+        .catch((err) => {
+          cloudSyncError = err instanceof Error ? err.message : String(err);
+          render();
+        });
       return;
     }
     state = res.state;
@@ -1381,6 +1776,25 @@ function buildDealWorkspaceModal(dealId: string): HTMLElement | null {
   const printBtn = el('button', { type: 'button', class: 'btn btn-sm' }, 'Print');
   printBtn.addEventListener('click', () => window.print());
 
+  const markSoldBtn =
+    isCloudDeal &&
+    cloudUser &&
+    deal.sellerId === cloudUser.uid &&
+    deal.status === 'completed' &&
+    linkedListing &&
+    !linkedListing.sold
+      ? el('button', { type: 'button', class: 'btn btn-success btn-sm' }, 'Mark Listing Sold')
+      : null;
+  markSoldBtn?.addEventListener('click', () => {
+    if (!linkedListing) return;
+    void saveListingCloud({ ...linkedListing, sold: true }, false)
+      .then(() => showToast('Marked listing as sold.'))
+      .catch((err) => {
+        cloudSyncError = err instanceof Error ? err.message : String(err);
+        render();
+      });
+  });
+
   const backdrop = el(
     'div',
     { class: 'modal-backdrop', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Deal ${deal.id} workspace` },
@@ -1391,10 +1805,10 @@ function buildDealWorkspaceModal(dealId: string): HTMLElement | null {
       el('p', { class: 'card-subtitle' }, `Buyer @${deal.buyerAlias} ↔ Seller @${deal.sellerAlias} · Status: ${DEAL_LABELS[deal.status]}`),
       el('h3', {}, 'Optometrist Verification Checklist'),
       checklistEl,
-      el('h3', {}, 'Buyer–Seller Messages (Local Demo Thread)'),
+      el('h3', {}, deal.isCloud ? 'Buyer–Seller Messages (Cloud Synced)' : 'Buyer–Seller Messages (Local Demo Thread)'),
       chatBox,
       sendForm,
-      el('div', { class: 'nav-actions' }, receiptBtn, printBtn),
+      el('div', { class: 'nav-actions' }, markSoldBtn, receiptBtn, printBtn),
     ),
   );
   backdrop.addEventListener('click', (e) => {
@@ -1487,9 +1901,49 @@ function render(): void {
   const notice = el(
     'div',
     { class: 'notice-strip' },
-    el('span', {}, 'Local demo marketplace (no backend/payments) · Verify prescription & PD with a licensed optometrist before daily wear.'),
+    el(
+      'span',
+      {},
+      cloudUser
+        ? 'Cloud Live (Firebase Auth + Firestore, no real payments) · Verify prescription & PD with a licensed optometrist.'
+        : 'Sample Preview mode · Sign in with Google for cross-device sync · Verify prescription & PD with a licensed optometrist.',
+    ),
     el('span', { class: 'badge badge-accent' }, '10% Platform Cut'),
   );
+
+  let errorBanner: HTMLElement | null = null;
+  if (cloudAuthError || cloudSyncError) {
+    const dismissBtn = el('button', { type: 'button', class: 'btn btn-sm' }, 'Dismiss');
+    dismissBtn.addEventListener('click', () => {
+      cloudAuthError = '';
+      cloudAuthStandaloneUrl = undefined;
+      cloudSyncError = '';
+      render();
+    });
+    const openLink = cloudAuthStandaloneUrl
+      ? el(
+          'a',
+          {
+            href: cloudAuthStandaloneUrl,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            class: 'btn btn-primary btn-sm',
+          },
+          'Open in Browser to Sign In',
+        )
+      : null;
+    errorBanner = el(
+      'div',
+      {
+        class: 'notice-strip',
+        role: 'alert',
+        'data-testid': 'cloud-error-banner',
+        style: 'border-color:var(--danger);background:rgba(239,68,68,0.12);color:var(--text);',
+      },
+      el('span', {}, cloudAuthError || cloudSyncError),
+      el('div', { class: 'nav-actions' }, openLink, dismissBtn),
+    );
+  }
 
   const main = el('main', { id: 'main-content', tabindex: '-1' });
   main.append(buildKpiRow());
@@ -1504,10 +1958,10 @@ function render(): void {
     { class: 'footer' },
     'Original clean-room implementation inspired by ',
     el('a', { href: 'https://www.instagram.com/reel/DgXkjJYRvTI/', target: '_blank', rel: 'noopener noreferrer' }, '@uvichar_'),
-    ' · MIT Licensed · Local browser storage only.',
+    cloudUser ? ' · MIT Licensed · Firebase Auth + Cloud Firestore.' : ' · MIT Licensed · Local preview + optional Google Sign-In.',
   );
 
-  root.append(el('div', { class: 'shell' }, notice, buildHeader(), main, footer));
+  root.append(el('div', { class: 'shell' }, notice, errorBanner, buildHeader(), main, footer));
 
   if (detailListingId) {
     const found = state.listings.find((l) => l.id === detailListingId);
@@ -1555,6 +2009,7 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     render();
   } else if (activeDealId) {
     activeDealId = null;
+    attachDealMessagesSub(null);
     render();
   } else if (detailListingId) {
     detailListingId = null;
@@ -1563,6 +2018,19 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
     }
     render();
   }
+});
+
+watchAuth((user) => {
+  cloudUser = user;
+  if (user) {
+    startCloudSubscriptions(user);
+  } else {
+    clearCloudSubscriptions();
+    const localState = loadState();
+    localBaselineListings = localState.listings.filter((l) => !l.isCloud);
+    state = localState;
+  }
+  render();
 });
 
 applyTheme();

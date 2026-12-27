@@ -35,6 +35,8 @@ export interface GlassesListing {
   photoDataUrl: string | null;
   notes: string;
   sold: boolean;
+  ownerId?: string;
+  isCloud?: boolean;
 }
 
 export interface BuyerAlert {
@@ -45,6 +47,8 @@ export interface BuyerAlert {
   pdMm: number | null;
   preferredSize: FrameSize | 'Any';
   maxBudgetInr: number;
+  ownerId?: string;
+  isCloud?: boolean;
 }
 
 export interface OptometristPartner {

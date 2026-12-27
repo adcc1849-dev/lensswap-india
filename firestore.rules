@@ -1,0 +1,382 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - /users/{userId}: { uid: string (immutable, == userId), displayName: string (1..80), handle: string (2..40), createdAt: timestamp (immutable, == request.time on create), updatedAt: timestamp (== request.time) } (NO PII / NO email)
+// - /listings/{listingId}: { id, ownerId (immutable), title (1..80), sellerAlias (1..40), city (1..50), rightEye: map{sph,cyl,axis}, leftEye: map{sph,cyl,axis}, pdMm: number|null, addPower: number|null, condition, frameSize, frameStyle, retailPriceInr: int, askingPriceInr: int, photoDataUrl: string|null (<= 600000), notes (<= 240), sold: bool, createdAt: timestamp (immutable), updatedAt: timestamp }
+// - /alerts/{alertId}: { id, ownerId (immutable), label (1..60), rightEye, leftEye, pdMm: number|null, preferredSize, maxBudgetInr: int, createdAt: timestamp (immutable), updatedAt: timestamp }
+// - /deals/{dealId}: { id, listingId, listingTitle, buyerId (immutable), sellerId (immutable), buyerAlias, sellerAlias, city, salePriceInr: int, retailPriceInr: int, shippingMethod, shippingCostInr: int, totalBuyerPaysInr: int, platformCutInr: int (exact rounded 10%), sellerPayoutInr: int, matchTier, status, checklist: map{powerChecked,pdAligned,frameInspected,sanitized}, createdAt: timestamp (immutable), updatedAt: timestamp }
+// - /deals/{dealId}/messages/{messageId}: { id, senderId (immutable), senderAlias (verified against parent deal), text (1..300), createdAt: timestamp (immutable, == request.time) }
+// - /wishlists/{userId}: { uid (immutable, == userId), listingIds: list<string> (<= 100, unique, joined <= 6400 chars), updatedAt: timestamp (== request.time) }
+//
+// Access Matrix:
+// - /users/{userId}: get: owner only; list: denied (prevents user enumeration); create/update/delete: owner only
+// - /listings/{listingId}: get/list: signed-in users; create: signed-in (ownerId == auth.uid, sold == false); update/delete: ownerId only
+// - /alerts/{alertId}: get/list/create/update/delete: ownerId only
+// - /deals/{dealId}: get/list: buyerId or sellerId; create: signed-in buyer (listing exists, sold==false, title/city/sellerAlias/prices match, checklist all false, status=='requested'); update: role-split transitions on active deals only (seller: requested->optometrist_check->confirmed->shipped_ready & checklist; buyer: shipped_ready->completed; cancel before shipped_ready by either party); delete: denied
+// - /deals/{dealId}/messages/{messageId}: get/list/create: deal participant (senderId == auth.uid, senderAlias matches participant role); update/delete: denied
+// - /wishlists/{userId}: get/create/update/delete: owner only; list: denied
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNonBlank(val, maxLen) {
+      return val is string
+        && val.size() >= 1
+        && val.size() <= maxLen
+        && val.matches('.*\\S.*');
+    }
+
+    function isValidEyePower(eye) {
+      return eye is map
+        && hasRequiredFields(eye, ['sph', 'cyl', 'axis'])
+        && hasOnlyAllowedFields(eye, ['sph', 'cyl', 'axis'])
+        && eye.sph is number && eye.sph >= -20 && eye.sph <= 20
+        && eye.cyl is number && eye.cyl >= -10 && eye.cyl <= 10
+        && eye.axis is number && eye.axis >= 0 && eye.axis <= 180;
+    }
+
+    function isValidOptionalPd(pd) {
+      return pd == null || (pd is number && pd >= 48 && pd <= 78);
+    }
+
+    function isValidOptionalAdd(add) {
+      return add == null || (add is number && add >= 0 && add <= 4);
+    }
+
+    function isValidPhotoDataUrl(photo) {
+      return photo == null
+        || (photo is string && photo.size() <= 600000
+          && photo.matches('^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$'));
+    }
+
+    function isValidUser(data) {
+      return hasRequiredFields(data, ['uid', 'displayName', 'handle', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields(data, ['uid', 'displayName', 'handle', 'createdAt', 'updatedAt'])
+        && isNonBlank(data.uid, 128)
+        && isNonBlank(data.displayName, 80)
+        && data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 40
+        && data.handle.matches('^[a-zA-Z0-9_.-]+$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidListing(data) {
+      return hasRequiredFields(data, [
+          'id', 'ownerId', 'title', 'sellerAlias', 'city',
+          'rightEye', 'leftEye', 'pdMm', 'addPower',
+          'condition', 'frameSize', 'frameStyle',
+          'retailPriceInr', 'askingPriceInr', 'photoDataUrl',
+          'notes', 'sold', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'id', 'ownerId', 'title', 'sellerAlias', 'city',
+          'rightEye', 'leftEye', 'pdMm', 'addPower',
+          'condition', 'frameSize', 'frameStyle',
+          'retailPriceInr', 'askingPriceInr', 'photoDataUrl',
+          'notes', 'sold', 'createdAt', 'updatedAt'
+        ])
+        && isNonBlank(data.id, 64)
+        && isNonBlank(data.ownerId, 128)
+        && isNonBlank(data.title, 80)
+        && isNonBlank(data.sellerAlias, 40)
+        && isNonBlank(data.city, 50)
+        && isValidEyePower(data.rightEye)
+        && isValidEyePower(data.leftEye)
+        && isValidOptionalPd(data.pdMm)
+        && isValidOptionalAdd(data.addPower)
+        && data.condition in ['Like New', 'Gently Used', 'Good', 'Frame Only']
+        && data.frameSize in ['Small', 'Medium', 'Large']
+        && data.frameStyle in ['Rectangle', 'Round', 'Wayfarer', 'Aviator', 'Cat-Eye', 'Rimless']
+        && data.retailPriceInr is int && data.retailPriceInr >= 100 && data.retailPriceInr <= 100000
+        && data.askingPriceInr is int && data.askingPriceInr >= 100 && data.askingPriceInr <= 100000
+        && data.askingPriceInr <= data.retailPriceInr
+        && isValidPhotoDataUrl(data.photoDataUrl)
+        && data.notes is string && data.notes.size() <= 240
+        && data.sold is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAlert(data) {
+      return hasRequiredFields(data, [
+          'id', 'ownerId', 'label', 'rightEye', 'leftEye',
+          'pdMm', 'preferredSize', 'maxBudgetInr', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'id', 'ownerId', 'label', 'rightEye', 'leftEye',
+          'pdMm', 'preferredSize', 'maxBudgetInr', 'createdAt', 'updatedAt'
+        ])
+        && isNonBlank(data.id, 64)
+        && isNonBlank(data.ownerId, 128)
+        && isNonBlank(data.label, 60)
+        && isValidEyePower(data.rightEye)
+        && isValidEyePower(data.leftEye)
+        && isValidOptionalPd(data.pdMm)
+        && data.preferredSize in ['Any', 'Small', 'Medium', 'Large']
+        && data.maxBudgetInr is int && data.maxBudgetInr >= 100 && data.maxBudgetInr <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChecklist(c) {
+      return c is map
+        && hasRequiredFields(c, ['powerChecked', 'pdAligned', 'frameInspected', 'sanitized'])
+        && hasOnlyAllowedFields(c, ['powerChecked', 'pdAligned', 'frameInspected', 'sanitized'])
+        && c.powerChecked is bool
+        && c.pdAligned is bool
+        && c.frameInspected is bool
+        && c.sanitized is bool;
+    }
+
+    function isEmptyChecklist(c) {
+      return c.powerChecked == false
+        && c.pdAligned == false
+        && c.frameInspected == false
+        && c.sanitized == false;
+    }
+
+    function isValidDealShipping(data) {
+      return (data.shippingMethod == 'optometrist_pickup' && data.shippingCostInr == 0)
+        || (data.shippingMethod == 'insured_courier' && data.shippingCostInr == 99);
+    }
+
+    function isValidDeal(data) {
+      return hasRequiredFields(data, [
+          'id', 'listingId', 'listingTitle', 'buyerId', 'sellerId',
+          'buyerAlias', 'sellerAlias', 'city',
+          'salePriceInr', 'retailPriceInr', 'shippingMethod', 'shippingCostInr',
+          'totalBuyerPaysInr', 'platformCutInr', 'sellerPayoutInr',
+          'matchTier', 'status', 'checklist', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'id', 'listingId', 'listingTitle', 'buyerId', 'sellerId',
+          'buyerAlias', 'sellerAlias', 'city',
+          'salePriceInr', 'retailPriceInr', 'shippingMethod', 'shippingCostInr',
+          'totalBuyerPaysInr', 'platformCutInr', 'sellerPayoutInr',
+          'matchTier', 'status', 'checklist', 'createdAt', 'updatedAt'
+        ])
+        && isNonBlank(data.id, 64)
+        && isNonBlank(data.listingId, 64)
+        && isNonBlank(data.listingTitle, 80)
+        && isNonBlank(data.buyerId, 128)
+        && isNonBlank(data.sellerId, 128)
+        && data.buyerId != data.sellerId
+        && isNonBlank(data.buyerAlias, 40)
+        && isNonBlank(data.sellerAlias, 40)
+        && isNonBlank(data.city, 50)
+        && data.salePriceInr is int && data.salePriceInr >= 100 && data.salePriceInr <= 100000
+        && data.retailPriceInr is int && data.retailPriceInr >= 100 && data.retailPriceInr <= 100000
+        && isValidDealShipping(data)
+        && data.totalBuyerPaysInr is int
+        && data.totalBuyerPaysInr == data.salePriceInr + data.shippingCostInr
+        && data.platformCutInr is int && data.platformCutInr >= 0 && data.platformCutInr <= data.salePriceInr
+        && data.platformCutInr == math.round(data.salePriceInr * 0.1)
+        && data.sellerPayoutInr is int && data.sellerPayoutInr >= 0 && data.sellerPayoutInr <= data.salePriceInr
+        && data.platformCutInr + data.sellerPayoutInr == data.salePriceInr
+        && data.matchTier in ['Exact Match', 'Close Fit', 'Frame Reuse']
+        && data.status in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready', 'completed', 'cancelled']
+        && isValidChecklist(data.checklist)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function listingMatchesDeal(data) {
+      let listingPath = /databases/$(database)/documents/listings/$(data.listingId);
+      return exists(listingPath)
+        && get(listingPath).data.ownerId == data.sellerId
+        && get(listingPath).data.sold == false
+        && get(listingPath).data.title == data.listingTitle
+        && get(listingPath).data.sellerAlias == data.sellerAlias
+        && get(listingPath).data.city == data.city
+        && get(listingPath).data.askingPriceInr == data.salePriceInr
+        && get(listingPath).data.retailPriceInr == data.retailPriceInr
+        && (data.matchTier != 'Exact Match' || get(listingPath).data.condition != 'Frame Only');
+    }
+
+    function isDealParticipant(dealId) {
+      let dealPath = /databases/$(database)/documents/deals/$(dealId);
+      return isAuthenticated()
+        && exists(dealPath)
+        && (get(dealPath).data.buyerId == request.auth.uid
+          || get(dealPath).data.sellerId == request.auth.uid);
+    }
+
+    function isMessageAliasValid(dealId, data) {
+      let deal = get(/databases/$(database)/documents/deals/$(dealId)).data;
+      return (deal.buyerId == request.auth.uid && data.senderAlias == deal.buyerAlias)
+        || (deal.sellerId == request.auth.uid && data.senderAlias == deal.sellerAlias);
+    }
+
+    function isValidMessage(data) {
+      return hasRequiredFields(data, ['id', 'senderId', 'senderAlias', 'text', 'createdAt'])
+        && hasOnlyAllowedFields(data, ['id', 'senderId', 'senderAlias', 'text', 'createdAt'])
+        && isNonBlank(data.id, 64)
+        && isNonBlank(data.senderId, 128)
+        && isNonBlank(data.senderAlias, 40)
+        && isNonBlank(data.text, 300)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWishlist(data) {
+      return hasRequiredFields(data, ['uid', 'listingIds', 'updatedAt'])
+        && hasOnlyAllowedFields(data, ['uid', 'listingIds', 'updatedAt'])
+        && isNonBlank(data.uid, 128)
+        && data.listingIds is list
+        && data.listingIds.size() <= 100
+        && data.listingIds.size() == data.listingIds.toSet().size()
+        && data.listingIds.join('').size() <= 6400
+        && data.updatedAt is timestamp;
+    }
+
+    function isAuthorizedDealUpdate(prevData, nextData) {
+      let isSeller = prevData.sellerId == request.auth.uid;
+      let isBuyer = prevData.buyerId == request.auth.uid;
+      let prev = prevData.status;
+      let next = nextData.status;
+      let active = prev in ['requested', 'optometrist_check', 'confirmed', 'shipped_ready'];
+      let changedKeys = nextData.diff(prevData).affectedKeys();
+      let checklistUnchanged = !changedKeys.hasAny(['checklist']);
+
+      let sellerChecklistEdit = isSeller
+        && prev in ['requested', 'optometrist_check', 'confirmed']
+        && next == prev
+        && changedKeys.hasOnly(['checklist', 'updatedAt']);
+
+      let sellerAdvance = isSeller && checklistUnchanged
+        && ((prev == 'requested' && next == 'optometrist_check')
+          || (prev == 'optometrist_check' && next == 'confirmed')
+          || (prev == 'confirmed' && next == 'shipped_ready'));
+
+      let buyerComplete = isBuyer && checklistUnchanged
+        && prev == 'shipped_ready' && next == 'completed';
+
+      let validCancel = checklistUnchanged
+        && next == 'cancelled'
+        && ((prev in ['requested', 'optometrist_check', 'confirmed'] && (isBuyer || isSeller))
+          || (prev == 'shipped_ready' && isSeller));
+
+      return active && (sellerChecklistEdit || sellerAdvance || buyerComplete || validCancel);
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && isValidUser(request.resource.data);
+      allow update: if isOwner(userId)
+        && areImmutableFieldsUnchanged(['uid', 'createdAt'])
+        && request.resource.data.updatedAt == request.time
+        && isValidUser(request.resource.data);
+      allow delete: if isOwner(userId);
+    }
+
+    match /listings/{listingId} {
+      allow get, list: if isAuthenticated();
+      allow create: if isAuthenticated()
+        && request.resource.data.id == listingId
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.sold == false
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && isValidListing(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['id', 'ownerId', 'createdAt'])
+        && request.resource.data.updatedAt == request.time
+        && isValidListing(request.resource.data);
+      allow delete: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /alerts/{alertId} {
+      allow get, list: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.id == alertId
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && isValidAlert(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['id', 'ownerId', 'createdAt'])
+        && request.resource.data.updatedAt == request.time
+        && isValidAlert(request.resource.data);
+      allow delete: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /deals/{dealId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.buyerId == request.auth.uid
+          || resource.data.sellerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && request.resource.data.id == dealId
+        && request.resource.data.buyerId == request.auth.uid
+        && request.resource.data.status == 'requested'
+        && isEmptyChecklist(request.resource.data.checklist)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && isValidDeal(request.resource.data)
+        && listingMatchesDeal(request.resource.data);
+      allow update: if isAuthenticated()
+        && (resource.data.buyerId == request.auth.uid
+          || resource.data.sellerId == request.auth.uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'checklist', 'updatedAt'])
+        && request.resource.data.updatedAt == request.time
+        && isAuthorizedDealUpdate(resource.data, request.resource.data)
+        && isValidDeal(request.resource.data);
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get, list: if isDealParticipant(dealId);
+        allow create: if isDealParticipant(dealId)
+          && request.resource.data.id == messageId
+          && request.resource.data.senderId == request.auth.uid
+          && isMessageAliasValid(dealId, request.resource.data)
+          && request.resource.data.createdAt == request.time
+          && isValidMessage(request.resource.data);
+        allow update, delete: if false;
+      }
+    }
+
+    match /wishlists/{userId} {
+      allow get, delete: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && request.resource.data.updatedAt == request.time
+        && isValidWishlist(request.resource.data);
+      allow update: if isOwner(userId)
+        && areImmutableFieldsUnchanged(['uid'])
+        && request.resource.data.updatedAt == request.time
+        && isValidWishlist(request.resource.data);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
