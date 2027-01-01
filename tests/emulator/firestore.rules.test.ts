@@ -108,6 +108,13 @@ function baseDealPayload(eventId: string, buyerAlias = 'buyer_b', matchTier = 'F
     sellerPayoutInr: 900,
     matchTier,
     status: 'requested',
+    publicRxSummary: {
+      condition: 'Like New',
+      rxCategory: 'Single Vision',
+      rxStrengthBand: 'Mild (0 to ±2.00)',
+      hasAstigmatism: true,
+      hasAdd: false,
+    },
     checklist: {
       powerChecked: false,
       pdAligned: false,
@@ -124,9 +131,20 @@ async function seedListingAndProfiles() {
   const buyerDb = authDb(BUYER_UID);
   const otherDb = authDb(OTHER_UID);
 
-  await assertSucceeds(setDoc(doc(sellerDb, 'users', SELLER_UID), baseUser(SELLER_UID, 'seller_a', 'Seller A')));
-  await assertSucceeds(setDoc(doc(buyerDb, 'users', BUYER_UID), baseUser(BUYER_UID, 'buyer_b', 'Buyer B')));
-  await assertSucceeds(setDoc(doc(otherDb, 'users', OTHER_UID), baseUser(OTHER_UID, 'other_c', 'Other C')));
+  const bSeller = writeBatch(sellerDb);
+  bSeller.set(doc(sellerDb, 'users', SELLER_UID), baseUser(SELLER_UID, 'seller_a', 'Seller A'));
+  bSeller.set(doc(sellerDb, 'handles', 'seller_a'), { uid: SELLER_UID, handle: 'seller_a', createdAt: serverTimestamp() });
+  await assertSucceeds(bSeller.commit());
+
+  const bBuyer = writeBatch(buyerDb);
+  bBuyer.set(doc(buyerDb, 'users', BUYER_UID), baseUser(BUYER_UID, 'buyer_b', 'Buyer B'));
+  bBuyer.set(doc(buyerDb, 'handles', 'buyer_b'), { uid: BUYER_UID, handle: 'buyer_b', createdAt: serverTimestamp() });
+  await assertSucceeds(bBuyer.commit());
+
+  const bOther = writeBatch(otherDb);
+  bOther.set(doc(otherDb, 'users', OTHER_UID), baseUser(OTHER_UID, 'other_c', 'Other C'));
+  bOther.set(doc(otherDb, 'handles', 'other_c'), { uid: OTHER_UID, handle: 'other_c', createdAt: serverTimestamp() });
+  await assertSucceeds(bOther.commit());
 
   const batch = writeBatch(sellerDb);
   batch.set(doc(sellerDb, 'listings', LISTING_ID), basePublicListing());
@@ -680,5 +698,163 @@ describe('Firestore security rules & two-account E2E (emulator)', () => {
     await assertFails(getDoc(doc(buyerDb, 'listings', LISTING_ID, 'private', 'rx')));
     const deletedListing = await getDoc(doc(buyerDb, 'listings', LISTING_ID));
     expect(deletedListing.exists()).toBe(false);
+  });
+
+  it('enforces unique handles, strict wishlist regex, notification settings, onboarding, support tickets, admin audit logs, and pre-acceptance drift guard', async () => {
+    await seedListingAndProfiles();
+    const sellerDb = authDb(SELLER_UID);
+    const buyerDb = authDb(BUYER_UID);
+    const otherDb = authDb(OTHER_UID);
+    const adminDb = testEnv
+      .authenticatedContext('uid-admin', { email: 'adityaprasadguin@gmail.com', email_verified: true })
+      .firestore() as unknown as Firestore;
+
+    // 1. Handle uniqueness: impersonation via /users without handle doc, squatting, uppercase bypass, and duplicate -> DENIED
+    await assertFails(setDoc(doc(buyerDb, 'handles', 'seller_a'), { uid: BUYER_UID, handle: 'seller_a', createdAt: serverTimestamp() }));
+    await assertFails(setDoc(doc(buyerDb, 'handles', 'squatted_name'), { uid: BUYER_UID, handle: 'squatted_name', createdAt: serverTimestamp() }));
+    await assertFails(setDoc(doc(buyerDb, 'users', BUYER_UID), baseUser(BUYER_UID, 'seller_a', 'Fake Seller')));
+    await assertFails(setDoc(doc(buyerDb, 'users', BUYER_UID), baseUser(BUYER_UID, 'Seller_A', 'Case Bypass')));
+    // Deleting reserved handle while user profile still points to it -> DENIED
+    await assertFails(deleteDoc(doc(sellerDb, 'handles', 'seller_a')));
+
+    // 2. Strict wishlist regex rejects whitespace-only & oversized IDs
+    await assertFails(setDoc(doc(buyerDb, 'wishlists', BUYER_UID), { uid: BUYER_UID, listingIds: ['   '], updatedAt: serverTimestamp() }));
+    await assertFails(setDoc(doc(buyerDb, 'wishlists', BUYER_UID), { uid: BUYER_UID, listingIds: ['a'.repeat(70)], updatedAt: serverTimestamp() }));
+
+    // 3. Notification settings owner-only & disabled channels cannot be enabled
+    await assertSucceeds(
+      setDoc(doc(buyerDb, 'users', BUYER_UID, 'settings', 'notifications'), {
+        uid: BUYER_UID,
+        matchAlerts: true,
+        dealRequests: true,
+        dealStatusUpdates: true,
+        paymentUpdates: false,
+        shippingUpdates: false,
+        emailOptIn: false,
+        smsOptIn: false,
+        updatedAt: serverTimestamp(),
+      }),
+    );
+    await assertFails(
+      setDoc(doc(buyerDb, 'users', BUYER_UID, 'settings', 'notifications'), {
+        uid: BUYER_UID,
+        matchAlerts: true,
+        dealRequests: true,
+        dealStatusUpdates: true,
+        paymentUpdates: true,
+        shippingUpdates: false,
+        emailOptIn: false,
+        smsOptIn: false,
+        updatedAt: serverTimestamp(),
+      }),
+    );
+    await assertFails(getDoc(doc(otherDb, 'users', BUYER_UID, 'settings', 'notifications')));
+
+    // 4. Optometrist onboarding: owner creates pending_review; invalid phone rejected; non-admin cannot approve; admin cannot mutate user fields; approved app cannot be deleted
+    await assertFails(
+      setDoc(doc(sellerDb, 'optometristApplications', 'OPT-BAD'), {
+        id: 'OPT-BAD',
+        applicantId: SELLER_UID,
+        clinicName: 'Test Opticals',
+        city: 'Pune',
+        address: 'MG Road, Pune',
+        hours: '10 AM - 8 PM',
+        lensometerFeeInr: 150,
+        contactPhone: '        ',
+        registrationNo: 'REG-123',
+        status: 'pending_review',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+    );
+    await assertSucceeds(
+      setDoc(doc(sellerDb, 'optometristApplications', 'OPT-1'), {
+        id: 'OPT-1',
+        applicantId: SELLER_UID,
+        clinicName: 'Test Opticals',
+        city: 'Pune',
+        address: 'MG Road, Pune',
+        hours: '10 AM - 8 PM',
+        lensometerFeeInr: 150,
+        contactPhone: '9876543210',
+        registrationNo: 'REG-123',
+        status: 'pending_review',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+    );
+    await assertFails(updateDoc(doc(sellerDb, 'optometristApplications', 'OPT-1'), { status: 'approved', updatedAt: serverTimestamp() }));
+    await assertFails(updateDoc(doc(adminDb, 'optometristApplications', 'OPT-1'), { clinicName: 'Tampered', updatedAt: serverTimestamp() }));
+    await assertFails(getDoc(doc(otherDb, 'optometristApplications', 'OPT-1')));
+    await assertSucceeds(updateDoc(doc(adminDb, 'optometristApplications', 'OPT-1'), { status: 'approved', updatedAt: serverTimestamp() }));
+    await assertFails(deleteDoc(doc(sellerDb, 'optometristApplications', 'OPT-1')));
+
+    // 5. Support tickets & immutable admin audit logs
+    await assertSucceeds(
+      setDoc(doc(buyerDb, 'supportTickets', 'SUP-1'), {
+        id: 'SUP-1',
+        userId: BUYER_UID,
+        category: 'privacy_dpdp',
+        subject: 'Data inquiry',
+        message: 'Testing DPDP support ticket creation.',
+        status: 'open',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }),
+    );
+    await assertFails(getDoc(doc(otherDb, 'supportTickets', 'SUP-1')));
+    await assertFails(updateDoc(doc(adminDb, 'supportTickets', 'SUP-1'), { message: 'Tampered', updatedAt: serverTimestamp() }));
+    await assertSucceeds(updateDoc(doc(adminDb, 'supportTickets', 'SUP-1'), { status: 'resolved', updatedAt: serverTimestamp() }));
+    await assertFails(deleteDoc(doc(buyerDb, 'supportTickets', 'SUP-1')));
+    await assertSucceeds(
+      setDoc(doc(adminDb, 'adminAuditLogs', 'AUD-1'), {
+        id: 'AUD-1',
+        adminId: 'uid-admin',
+        action: 'ticket_resolved',
+        targetPath: 'supportTickets/SUP-1',
+        note: 'Resolved test ticket',
+        createdAt: serverTimestamp(),
+      }),
+    );
+    await assertFails(getDoc(doc(buyerDb, 'adminAuditLogs', 'AUD-1')));
+    await assertFails(updateDoc(doc(adminDb, 'adminAuditLogs', 'AUD-1'), { note: 'tamper' }));
+    await assertFails(deleteDoc(doc(adminDb, 'adminAuditLogs', 'AUD-1')));
+
+    // 6. Deal create referencing nonexistent listing -> clean DENIED (no eager-let crash)
+    const missingDealBatch = writeBatch(buyerDb);
+    missingDealBatch.set(doc(buyerDb, 'deals', `DEAL-NOPE-${BUYER_UID}`), {
+      ...baseDealPayload('EVT-NOPE'),
+      id: `DEAL-NOPE-${BUYER_UID}`,
+      listingId: 'NOPE',
+    });
+    missingDealBatch.set(doc(buyerDb, 'deals', `DEAL-NOPE-${BUYER_UID}`, 'events', 'EVT-NOPE'), {
+      id: 'EVT-NOPE',
+      dealId: `DEAL-NOPE-${BUYER_UID}`,
+      actorId: BUYER_UID,
+      actorRole: 'buyer',
+      type: 'created',
+      fromStatus: null,
+      toStatus: 'requested',
+      note: 'Missing listing test',
+      createdAt: serverTimestamp(),
+    });
+    await assertFails(missingDealBatch.commit());
+
+    // 7. Pre-acceptance listing switch to Frame Only blocks accepting deal created against Mild Rx summary!
+    await createDealAtomic(buyerDb, 'EVT-PRE-DRIFT');
+    const flipBatch = writeBatch(sellerDb);
+    flipBatch.update(doc(sellerDb, 'listings', LISTING_ID), {
+      condition: 'Frame Only',
+      rxCategory: 'Frame Only',
+      rxStrengthBand: 'Frame Only',
+      hasAstigmatism: false,
+      hasAdd: false,
+      updatedAt: serverTimestamp(),
+    });
+    flipBatch.delete(doc(sellerDb, 'listings', LISTING_ID, 'private', 'rx'));
+    await assertSucceeds(flipBatch.commit());
+    await assertFails(
+      transitionDealAtomic(sellerDb, SELLER_UID, 'seller', 'requested', 'optometrist_check', 'EVT-ACCEPT-DRIFT'),
+    );
   });
 });

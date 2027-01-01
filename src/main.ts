@@ -10,7 +10,14 @@ import {
   SHIPPING_OPTIONS,
   ShippingMethod,
   TOLERANCE_PRESETS,
+  derivePublicRxSummary,
 } from './core/data';
+import {
+  LegalSection,
+  buildLegalSupportModal,
+  buildNotificationPrefsSection,
+  buildOptometristOnboardingPanel,
+} from './legal';
 import { compressImageFile } from './core/image';
 import {
   AppState,
@@ -60,8 +67,15 @@ import {
   validateSafeImageDataUrl,
 } from './core/validation';
 import {
+  ADMIN_EMAIL,
+  AdminAuditLogRecord,
+  DEFAULT_NOTIFICATION_PREFS,
+  NotificationPrefs,
+  OptometristApplicationRecord,
+  SupportTicketRecord,
   createDealCloud,
   deleteAlertCloud,
+  deleteAuthAccount,
   deleteListingCloud,
   deleteMyCloudData,
   ensureRecentAuth,
@@ -70,24 +84,30 @@ import {
   fetchListingPrivateRx,
   makeCloudDealId,
   normalizeHandle,
+  reviewOptometristApplicationAdmin,
   saveAlertCloud,
   saveListingCloud,
   saveWishlistCloud,
   sendDealMessageCloud,
   signInWithGoogle,
   signOutUser,
+  subscribeAdminAuditLogs,
   subscribeAlerts,
   subscribeDealEvents,
   subscribeDealMessages,
   subscribeDeals,
   subscribeListings,
+  subscribeNotificationPrefs,
+  subscribeOptometristApps,
+  subscribeSupportTickets,
   subscribeWishlist,
   updateDealCloud,
   updateListingSoldCloud,
+  updateSupportTicketStatusAdmin,
   watchAuth,
 } from './firebase';
 
-type ViewTab = 'match' | 'list' | 'deals' | 'alerts' | 'optometrists';
+type ViewTab = 'match' | 'list' | 'deals' | 'alerts' | 'optometrists' | 'admin';
 type DealFilter = 'all' | 'buying' | 'selling' | 'active' | 'closed';
 
 let state: AppState = loadState();
@@ -98,6 +118,13 @@ let cloudUser: User | null = null;
 let cloudAuthError = '';
 let cloudAuthStandaloneUrl: string | undefined;
 let cloudSyncError = '';
+let isOffline = typeof navigator !== 'undefined' ? !navigator.onLine : false;
+let showLegalModal = false;
+let legalSection: LegalSection = 'terms';
+let notifPrefs: NotificationPrefs = { ...DEFAULT_NOTIFICATION_PREFS };
+let optApps: OptometristApplicationRecord[] = [];
+let supportTickets: SupportTicketRecord[] = [];
+let adminAuditLogs: AdminAuditLogRecord[] = [];
 let unsubCloud: Unsubscribe[] = [];
 let unsubDealMessages: Unsubscribe | null = null;
 let unsubDealEvents: Unsubscribe | null = null;
@@ -206,6 +233,10 @@ function clearCloudSubscriptions(): void {
   subscribedDealId = null;
   cloudListings = [];
   privateRxCache.clear();
+  notifPrefs = { ...DEFAULT_NOTIFICATION_PREFS };
+  optApps = [];
+  supportTickets = [];
+  adminAuditLogs = [];
 }
 
 function hydrateAuthorizedPrivateRx(listings: GlassesListing[]): void {
@@ -368,7 +399,41 @@ function startCloudSubscriptions(user: User): void {
       },
       onErr,
     ),
+    subscribeNotificationPrefs(
+      user.uid,
+      (prefs) => {
+        notifPrefs = prefs;
+        render();
+      },
+      onErr,
+    ),
+    subscribeOptometristApps(
+      user.uid,
+      user.email === ADMIN_EMAIL && user.emailVerified,
+      (items) => {
+        optApps = items;
+        render();
+      },
+      onErr,
+    ),
+    subscribeSupportTickets(
+      user.uid,
+      user.email === ADMIN_EMAIL && user.emailVerified,
+      (items) => {
+        supportTickets = items;
+        render();
+      },
+      onErr,
+    ),
   );
+  if (user.email === ADMIN_EMAIL && user.emailVerified) {
+    unsubCloud.push(
+      subscribeAdminAuditLogs((logs) => {
+        adminAuditLogs = logs;
+        render();
+      }, onErr),
+    );
+  }
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -533,6 +598,9 @@ function buildHeader(): HTMLElement {
     { id: 'deals', label: `Deals (${state.deals.length})` },
     { id: 'alerts', label: `Alerts (${state.alerts.length})` },
     { id: 'optometrists', label: 'Optometrists' },
+    ...(cloudUser && cloudUser.email === ADMIN_EMAIL && cloudUser.emailVerified
+      ? [{ id: 'admin' as ViewTab, label: 'Admin' }]
+      : []),
   ];
   for (const t of tabs) {
     const btn = el(
@@ -1168,12 +1236,40 @@ function buildListView(): HTMLElement {
     render();
   });
 
+  const editingExisting = editingListingId ? state.listings.find((l) => l.id === editingListingId) : undefined;
+  const rxFieldsLocked = Boolean(cloudUser && editingExisting?.isCloud && editingExisting.rxLocked);
+  const sellerInpLocked = el('input', {
+    id: 'lst-seller',
+    type: 'text',
+    class: 'input',
+    value: cloudUser && !editingListingId ? state.activeHandle : lstSeller,
+    placeholder: 'e.g., priya_blr',
+    'aria-label': 'Seller alias',
+  });
+  if (cloudUser) {
+    sellerInpLocked.disabled = true;
+    sellerInpLocked.setAttribute('readonly', 'readonly');
+  } else {
+    sellerInpLocked.addEventListener('input', () => {
+      lstSeller = sellerInpLocked.value;
+    });
+  }
+  const conditionSel = mkOptSel('lst-condition', CONDITIONS, lstCondition, (v) => (lstCondition = v as FrameCondition));
+  if (rxFieldsLocked) {
+    (conditionSel as HTMLSelectElement).disabled = true;
+    pdInp.disabled = true;
+    addInp.disabled = true;
+  }
+
   const form = el(
     'form',
     { novalidate: 'novalidate' },
     uploadZone,
     fileInput,
     removePhotoBtn,
+    rxFieldsLocked
+      ? el('div', { class: 'warning-note', role: 'status', style: 'margin-bottom:10px;' }, 'Loading private prescription from Firestore — condition and Rx fields are temporarily locked until hydration finishes.')
+      : null,
     el(
       'div',
       { class: 'form-grid' },
@@ -1183,28 +1279,24 @@ function buildListView(): HTMLElement {
       mkText('lst-brand', 'Brand (optional)', lstBrand, 'e.g., Lenskart, Ray-Ban, Titan', (v) => {
         lstBrand = v;
       }),
-      mkText(
-        'lst-seller',
-        cloudUser ? 'Seller alias (frozen profile handle)' : 'Seller alias',
-        cloudUser && !editingListingId ? state.activeHandle : lstSeller,
-        'e.g., priya_blr',
-        (v) => {
-          if (!cloudUser) lstSeller = v;
-        },
-      ),
+      el('div', { class: 'field' }, el('label', { for: 'lst-seller' }, cloudUser ? 'Seller alias (locked to profile)' : 'Seller alias'), sellerInpLocked),
       mkText('lst-city', 'City', lstCity, 'e.g., Bengaluru', (v) => {
         lstCity = v;
       }),
-      el('div', { class: 'field' }, el('label', { for: 'lst-condition' }, 'Condition'), mkOptSel('lst-condition', CONDITIONS, lstCondition, (v) => (lstCondition = v as FrameCondition))),
+      el('div', { class: 'field' }, el('label', { for: 'lst-condition' }, 'Condition'), conditionSel),
       el('div', { class: 'field' }, el('label', { for: 'lst-size' }, 'Frame size'), mkOptSel('lst-size', FRAME_SIZES, lstSize, (v) => (lstSize = v as FrameSize))),
       el('div', { class: 'field' }, el('label', { for: 'lst-style' }, 'Frame style'), mkOptSel('lst-style', FRAME_STYLES, lstStyle, (v) => (lstStyle = v as FrameStyle))),
     ),
-    buildEyePowerInputs('lst-r', 'Right Eye (R)', lstRight, (n) => {
-      lstRight = n;
-    }),
-    buildEyePowerInputs('lst-l', 'Left Eye (L)', lstLeft, (n) => {
-      lstLeft = n;
-    }),
+    rxFieldsLocked
+      ? el('div', { class: 'explain-box', style: 'margin:8px 0;' }, 'Exact R/L SPH, CYL, AXIS fields are locked until private/rx finishes loading.')
+      : buildEyePowerInputs('lst-r', 'Right Eye (R)', lstRight, (n) => {
+          lstRight = n;
+        }),
+    rxFieldsLocked
+      ? null
+      : buildEyePowerInputs('lst-l', 'Left Eye (L)', lstLeft, (n) => {
+          lstLeft = n;
+        }),
     el(
       'div',
       { class: 'form-grid' },
@@ -1722,16 +1814,121 @@ function buildOptometristsView(): HTMLElement {
   }
 
   return el(
+    'div',
+    {},
+    el(
+      'section',
+      { class: 'card' },
+      el(
+        'div',
+        { class: 'listing-top' },
+        el('div', {}, el('h2', {}, 'Optometrist Verification Guide'), el('p', { class: 'card-subtitle' }, 'No affiliated partner clinics are onboarded yet — use this checklist at any licensed local optometrist before wearing pre-owned prescription lenses.')),
+        el('div', { class: 'nav-actions' }, citySel, copyChecklistBtn),
+      ),
+      el('div', { class: 'warning-note', style: 'margin-top:8px;' }, 'LensSwap India does not publish clinic pricing or opening hours. Confirm verification fees, lensometer availability, and timings directly with your local optical store.'),
+      grid,
+    ),
+    buildOptometristOnboardingPanel({
+      cloudUser,
+      apps: optApps,
+      onToast: showToast,
+      onError: (msg) => {
+        cloudSyncError = msg;
+        render();
+      },
+      onRequestSignIn: () => void handleCloudSignIn(),
+    }),
+  );
+}
+
+function buildAdminView(): HTMLElement {
+  if (!cloudUser || cloudUser.email !== ADMIN_EMAIL || !cloudUser.emailVerified) {
+    return el('section', { class: 'card' }, el('h2', {}, 'Restricted'), el('p', { class: 'card-subtitle' }, 'Admin moderation requires verified admin sign-in.'));
+  }
+  const appList = el('div', { style: 'display:flex;flex-direction:column;gap:8px;margin-bottom:14px;' });
+  if (optApps.length === 0) {
+    appList.append(el('p', { class: 'card-subtitle' }, 'No clinic onboarding applications yet.'));
+  } else {
+    for (const a of optApps) {
+      const approveBtn = el('button', { type: 'button', class: 'btn btn-primary btn-sm' }, 'Approve');
+      approveBtn.addEventListener('click', () => {
+        void reviewOptometristApplicationAdmin(a, 'approved')
+          .then(() => showToast(`Approved ${a.clinicName}.`))
+          .catch((err) => {
+            cloudSyncError = err instanceof Error ? err.message : String(err);
+            render();
+          });
+      });
+      const rejectBtn = el('button', { type: 'button', class: 'btn btn-danger btn-sm' }, 'Reject');
+      rejectBtn.addEventListener('click', () => {
+        void reviewOptometristApplicationAdmin(a, 'rejected')
+          .then(() => showToast(`Rejected ${a.clinicName}.`))
+          .catch((err) => {
+            cloudSyncError = err instanceof Error ? err.message : String(err);
+            render();
+          });
+      });
+      appList.append(
+        el(
+          'div',
+          { class: 'listing-card' },
+          el('div', { class: 'listing-top' }, el('strong', {}, `${a.clinicName} · ${a.city}`), el('span', { class: 'badge badge-info' }, a.status)),
+          el('div', { style: 'font-size:0.78rem;color:var(--text-muted);' }, `${a.address} · Reg: ${a.registrationNo} · Fee: ${formatInr(a.lensometerFeeInr)}`),
+          a.status === 'pending_review' ? el('div', { class: 'nav-actions' }, approveBtn, rejectBtn) : null,
+        ),
+      );
+    }
+  }
+
+  const ticketList = el('div', { style: 'display:flex;flex-direction:column;gap:8px;margin-bottom:14px;' });
+  if (supportTickets.length === 0) {
+    ticketList.append(el('p', { class: 'card-subtitle' }, 'No support tickets submitted yet.'));
+  } else {
+    for (const t of supportTickets) {
+      const resolveBtn = el('button', { type: 'button', class: 'btn btn-primary btn-sm' }, 'Mark Resolved');
+      resolveBtn.addEventListener('click', () => {
+        void updateSupportTicketStatusAdmin(t, 'resolved')
+          .then(() => showToast(`Resolved ticket ${t.id}.`))
+          .catch((err) => {
+            cloudSyncError = err instanceof Error ? err.message : String(err);
+            render();
+          });
+      });
+      ticketList.append(
+        el(
+          'div',
+          { class: 'listing-card' },
+          el('div', { class: 'listing-top' }, el('strong', {}, t.subject), el('span', { class: 'badge badge-info' }, t.status)),
+          el('div', { style: 'font-size:0.78rem;color:var(--text-muted);' }, `${t.id} · ${t.category}`),
+          el('p', { style: 'font-size:0.82rem;margin:4px 0;' }, t.message),
+          t.status !== 'resolved' ? el('div', { class: 'nav-actions' }, resolveBtn) : null,
+        ),
+      );
+    }
+  }
+
+  const auditList = el('div', { style: 'display:flex;flex-direction:column;gap:6px;' });
+  if (adminAuditLogs.length === 0) {
+    auditList.append(el('p', { class: 'card-subtitle' }, 'No admin audit events recorded yet.'));
+  } else {
+    for (const log of adminAuditLogs.slice(0, 20)) {
+      auditList.append(
+        el('div', { class: 'explain-box', style: 'font-size:0.76rem;' }, `${log.createdAt.slice(0, 16)} · ${log.action} · ${log.targetPath} — ${log.note}`),
+      );
+    }
+  }
+
+  return el(
     'section',
     { class: 'card' },
-    el(
-      'div',
-      { class: 'listing-top' },
-      el('div', {}, el('h2', {}, 'Optometrist Verification Guide'), el('p', { class: 'card-subtitle' }, 'No affiliated partner clinics are onboarded yet — use this checklist at any licensed local optometrist before wearing pre-owned prescription lenses.')),
-      el('div', { class: 'nav-actions' }, citySel, copyChecklistBtn),
-    ),
-    el('div', { class: 'warning-note', style: 'margin-top:8px;' }, 'LensSwap India does not publish clinic pricing or opening hours. Confirm verification fees, lensometer availability, and timings directly with your local optical store.'),
-    grid,
+    el('h2', {}, 'Admin Moderation & Audit Log'),
+    el('p', { class: 'card-subtitle' }, 'Protected by Firestore isAdmin() verified email rule. Every moderation action appends an immutable /adminAuditLogs entry.'),
+    el('h3', {}, `Optometrist Onboarding Applications (${optApps.length})`),
+    appList,
+    el('h3', {}, `Support & Grievance Tickets (${supportTickets.length})`),
+    ticketList,
+    el('h3', {}, `Immutable Admin Audit Log (${adminAuditLogs.length})`),
+    auditList,
   );
 }
 
@@ -1817,11 +2014,24 @@ function buildListingDetailModal(listing: GlassesListing): HTMLElement {
       return;
     }
     if (isCloudListing && cloudUser && listing.ownerId && detCloudId) {
+      const summary = derivePublicRxSummary({
+        condition: listing.condition,
+        rightEye: listing.rightEye,
+        leftEye: listing.leftEye,
+        addPower: listing.addPower,
+      });
       const cloudDeal = {
         ...res.deal,
         id: detCloudId,
         buyerId: cloudUser.uid,
         sellerId: listing.ownerId,
+        publicRxSummary: {
+          condition: listing.condition,
+          rxCategory: listing.rxCategory ?? summary.rxCategory,
+          rxStrengthBand: listing.rxStrengthBand ?? summary.rxStrengthBand,
+          hasAstigmatism: typeof listing.hasAstigmatism === 'boolean' ? listing.hasAstigmatism : summary.hasAstigmatism,
+          hasAdd: typeof listing.hasAdd === 'boolean' ? listing.hasAdd : summary.hasAdd,
+        },
         isCloud: true,
       };
       void createDealCloud(cloudDeal)
@@ -2366,10 +2576,18 @@ function buildPrivacyModal(): HTMLElement {
             return;
           }
           clearCloudSubscriptions();
-          void signOutUser();
-          finishLocal(
-            `Deleted ${res.deletedAlerts} alerts, ${res.deletedRxDocs} private Rx docs, ${res.deletedListings} listings, wishlist & profile; anonymized ${res.anonymizedDeals}/${res.retainedAuditRecords} retained exchange records and signed out.`,
-          );
+          void deleteAuthAccount(targetUser).then((authRes) => {
+            if (!authRes.deleted) {
+              void signOutUser();
+              finishLocal(
+                `Deleted ${res.deletedAlerts} alerts, ${res.deletedRxDocs} private Rx docs, ${res.deletedListings} listings, wishlist, handle & profile; anonymized ${res.anonymizedDeals}/${res.retainedAuditRecords} deals. Auth user deletion requires retry (${authRes.error ?? 're-auth needed'}).`,
+              );
+              return;
+            }
+            finishLocal(
+              `Deleted ${res.deletedAlerts} alerts, ${res.deletedRxDocs} private Rx docs, ${res.deletedListings} listings, wishlist, handle, profile & Firebase Auth account; anonymized ${res.anonymizedDeals}/${res.retainedAuditRecords} retained deals.`,
+            );
+          });
         })
         .catch((err) => {
           isDeletingData = false;
@@ -2388,6 +2606,19 @@ function buildPrivacyModal(): HTMLElement {
       'div',
       { class: 'modal' },
       el('div', { class: 'listing-top' }, el('h2', {}, 'Privacy, Transparency & Your Data'), closeBtn),
+      buildNotificationPrefsSection({
+        cloudUser,
+        prefs: notifPrefs,
+        onLocalChange: (next) => {
+          notifPrefs = next;
+          render();
+        },
+        onToast: showToast,
+        onError: (msg) => {
+          cloudSyncError = msg;
+          render();
+        },
+      }),
       el(
         'div',
         { class: 'explain-box', style: 'margin-bottom:10px;' },
@@ -2517,12 +2748,21 @@ function render(): void {
     );
   }
 
+  const offlineBanner = isOffline
+    ? el(
+        'div',
+        { class: 'notice-strip', role: 'status', 'data-testid': 'offline-banner' },
+        el('span', {}, 'Offline mode: showing cached local view. Cloud sync and writes resume automatically when reconnected.'),
+      )
+    : null;
+
   const main = el('main', { id: 'main-content', tabindex: '-1' });
   main.append(buildKpiRow());
   if (activeTab === 'match') main.append(buildMatchView());
   else if (activeTab === 'list') main.append(buildListView());
   else if (activeTab === 'deals') main.append(buildDealsView());
   else if (activeTab === 'alerts') main.append(buildAlertsView());
+  else if (activeTab === 'admin') main.append(buildAdminView());
   else main.append(buildOptometristsView());
 
   const privacyBtn = el(
@@ -2536,6 +2776,16 @@ function render(): void {
     render();
   });
 
+  const legalBtn = el(
+    'button',
+    { type: 'button', class: 'btn btn-sm', style: 'margin-left:6px;', 'data-testid': 'open-legal-modal' },
+    'Legal & Support',
+  );
+  legalBtn.addEventListener('click', () => {
+    showLegalModal = true;
+    render();
+  });
+
   const footer = el(
     'footer',
     { class: 'footer' },
@@ -2543,9 +2793,10 @@ function render(): void {
     el('a', { href: 'https://www.instagram.com/reel/DgXkjJYRvTI/', target: '_blank', rel: 'noopener noreferrer' }, '@uvichar_'),
     cloudUser ? ' · MIT Licensed · Firebase Auth + Cloud Firestore.' : ' · MIT Licensed · Local preview + optional Google Sign-In.',
     privacyBtn,
+    legalBtn,
   );
 
-  root.append(el('div', { class: 'shell' }, notice, errorBanner, buildHeader(), main, footer));
+  root.append(el('div', { class: 'shell' }, notice, offlineBanner, errorBanner, buildHeader(), main, footer));
 
   if (detailListingId) {
     const found = state.listings.find((l) => l.id === detailListingId);
@@ -2566,6 +2817,29 @@ function render(): void {
   }
   if (showRxGuide) root.append(buildRxGuideModal());
   if (showPrivacyModal) root.append(buildPrivacyModal());
+  if (showLegalModal) {
+    root.append(
+      buildLegalSupportModal({
+        activeSection: legalSection,
+        onSelectSection: (s) => {
+          legalSection = s;
+          render();
+        },
+        onClose: () => {
+          showLegalModal = false;
+          render();
+        },
+        cloudUser,
+        myTickets: supportTickets.filter((t) => !cloudUser || t.userId === cloudUser.uid),
+        onToast: showToast,
+        onError: (msg) => {
+          cloudSyncError = msg;
+          render();
+        },
+        onRequestSignIn: () => void handleCloudSignIn(),
+      }),
+    );
+  }
   if (showResetConfirm) root.append(buildResetConfirmModal());
   renderToast();
 
@@ -2584,6 +2858,15 @@ function render(): void {
   }
 }
 
+window.addEventListener('online', () => {
+  isOffline = false;
+  render();
+});
+window.addEventListener('offline', () => {
+  isOffline = true;
+  render();
+});
+
 window.addEventListener('hashchange', () => {
   const targetId = parseListingDeepLink(window.location.hash);
   if (targetId && state.listings.some((l) => l.id === targetId)) {
@@ -2596,6 +2879,9 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
   if (e.key !== 'Escape') return;
   if (showResetConfirm) {
     showResetConfirm = false;
+    render();
+  } else if (showLegalModal) {
+    showLegalModal = false;
     render();
   } else if (showPrivacyModal) {
     showPrivacyModal = false;

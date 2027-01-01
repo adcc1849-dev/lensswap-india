@@ -1,4 +1,4 @@
-import { AppState, createDefaultState, defaultChecklist } from './state';
+import { AppState, createDefaultState, defaultChecklist, detectPreferredTheme } from './state';
 import { sanitizeText, validateSafeImageDataUrl } from './validation';
 
 const STORAGE_KEY_V2 = 'lensswap_india_state_v2';
@@ -160,7 +160,7 @@ export function clearLocalData(): AppState {
   }
   const empty: AppState = {
     version: 2,
-    theme: 'dark',
+    theme: detectPreferredTheme(),
     activeHandle: 'member',
     wishlistIds: [],
     listings: [],

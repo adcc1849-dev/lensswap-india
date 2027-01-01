@@ -1,0 +1,61 @@
+rules_version = '2';
+
+// Hardened Cloud Storage rules for LensSwap India (PENDING Blaze/Storage provisioning approval).
+// Bucket layout: /listings/{ownerId}/{listingId}/{photoId}
+//              /disputes/{dealId}/{userId}/{evidenceId}
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isValidImage() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType in ['image/png', 'image/jpeg', 'image/webp'];
+    }
+
+    function isDealParticipant(dealId) {
+      let dealPath = /databases/lensswap-india-db/documents/deals/$(dealId);
+      return isAuthenticated()
+        && firestore.exists(dealPath)
+        && (firestore.get(dealPath).data.buyerId == request.auth.uid
+          || firestore.get(dealPath).data.sellerId == request.auth.uid);
+    }
+
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email == 'adityaprasadguin@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isListingOwner(listingId) {
+      let listingPath = /databases/lensswap-india-db/documents/listings/$(listingId);
+      return isAuthenticated()
+        && firestore.exists(listingPath)
+        && firestore.get(listingPath).data.ownerId == request.auth.uid;
+    }
+
+    match /listings/{ownerId}/{listingId}/{photoId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated()
+        && request.auth.uid == ownerId
+        && isListingOwner(listingId)
+        && isValidImage();
+      allow delete: if isAuthenticated() && request.auth.uid == ownerId;
+    }
+
+    match /disputes/{dealId}/{userId}/{evidenceId} {
+      allow read: if isDealParticipant(dealId) || isAdmin();
+      allow create: if isDealParticipant(dealId)
+        && request.auth.uid == userId
+        && isValidImage();
+      allow update, delete: if false;
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

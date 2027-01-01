@@ -86,6 +86,13 @@ export interface ExchangeDeal {
   buyerAnonymized?: boolean;
   sellerAnonymized?: boolean;
   lastEventId?: string;
+  publicRxSummary?: {
+    condition: FrameCondition;
+    rxCategory: string;
+    rxStrengthBand: string;
+    hasAstigmatism: boolean;
+    hasAdd: boolean;
+  };
   city: string;
   salePriceInr: number;
   retailPriceInr: number;
@@ -145,11 +152,22 @@ export function defaultChecklist(): OptometristChecklist {
   };
 }
 
+export function detectPreferredTheme(): 'dark' | 'light' {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    try {
+      return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  }
+  return 'dark';
+}
+
 export function createDefaultState(): AppState {
   const cut = calculatePlatformCut(950);
   return {
     version: 2,
-    theme: 'dark',
+    theme: detectPreferredTheme(),
     activeHandle: 'ananya_ind',
     wishlistIds: ['LS-101'],
     listings: [...SAMPLE_LISTINGS],

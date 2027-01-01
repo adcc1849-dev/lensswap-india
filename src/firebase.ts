@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
   User,
+  deleteUser,
   getAuth,
   onAuthStateChanged,
   reauthenticateWithPopup,
@@ -98,11 +99,15 @@ export function normalizeHandle(raw: string): string {
   return cleaned.length >= 2 ? cleaned : 'lensswap_user';
 }
 
-function makeEventId(): string {
+function makeDocId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `EVT-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
+    return `${prefix}-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
   }
-  return `EVT-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  return `${prefix}-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+}
+
+function makeEventId(): string {
+  return makeDocId('EVT');
 }
 
 export interface SignInResult {
@@ -167,37 +172,74 @@ function toIso(val: unknown): string {
   return new Date().toISOString();
 }
 
+export const ADMIN_EMAIL = 'adityaprasadguin@gmail.com';
+
+export async function deleteAuthAccount(user: User): Promise<{ deleted: boolean; error?: string }> {
+  try {
+    await ensureRecentAuth(user);
+    await deleteUser(user);
+    return { deleted: true };
+  } catch (err) {
+    return { deleted: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 export async function ensureUserProfile(user: User, preferredHandle?: string): Promise<string> {
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
+  const reserveHandle = async (candidateRaw: string, previousHandle?: string): Promise<string> => {
+    const base = normalizeHandle(candidateRaw);
+    const tryIds = [base, normalizeHandle(`${base}_${user.uid.slice(0, 5)}`)];
+    for (const candidate of tryIds) {
+      const hRef = doc(db, 'handles', candidate);
+      const hSnap = await getDoc(hRef);
+      if (hSnap.exists() && hSnap.data().uid !== user.uid) continue;
+      if (hSnap.exists() && hSnap.data().uid === user.uid) return candidate;
+      const now = serverTimestamp();
+      const batch = writeBatch(db);
+      batch.set(hRef, { uid: user.uid, handle: candidate, createdAt: now });
+      if (previousHandle && previousHandle !== candidate) {
+        batch.delete(doc(db, 'handles', previousHandle));
+      }
+      if (previousHandle) {
+        const cleanDisplay = (user.displayName || '').trim().slice(0, 80) || candidate;
+        batch.update(ref, { displayName: cleanDisplay, handle: candidate, updatedAt: now });
+      } else {
+        const baseName = (user.displayName || '').trim().slice(0, 80) || 'LensSwap Member';
+        batch.set(ref, { uid: user.uid, displayName: baseName, handle: candidate, createdAt: now, updatedAt: now });
+      }
+      await batch.commit();
+      return candidate;
+    }
+    throw new Error('Could not reserve a unique handle. Please choose a different alias.');
+  };
+
   try {
     const snap = await getDoc(ref);
-    const now = serverTimestamp();
     if (snap.exists()) {
       const data = snap.data();
-      const handle = normalizeHandle(
-        preferredHandle || (typeof data.handle === 'string' ? data.handle : user.displayName || 'member'),
-      );
-      if (preferredHandle && handle !== data.handle) {
-        const cleanDisplay = (user.displayName || '').trim().slice(0, 80) || handle;
-        await updateDoc(ref, {
-          displayName: cleanDisplay,
-          handle,
-          updatedAt: now,
-        });
+      const currentHandle = typeof data.handle === 'string' ? normalizeHandle(data.handle) : '';
+      if (preferredHandle && normalizeHandle(preferredHandle) !== currentHandle) {
+        return await reserveHandle(preferredHandle, currentHandle || undefined);
       }
-      return handle;
+      if (currentHandle) {
+        const hSnap = await getDoc(doc(db, 'handles', currentHandle));
+        if (!hSnap.exists()) {
+          const now = serverTimestamp();
+          const backfillBatch = writeBatch(db);
+          backfillBatch.set(doc(db, 'handles', currentHandle), {
+            uid: user.uid,
+            handle: currentHandle,
+            createdAt: now,
+          });
+          backfillBatch.update(ref, { handle: currentHandle, updatedAt: now });
+          await backfillBatch.commit();
+        }
+        return currentHandle;
+      }
     }
     const baseName = (user.displayName || '').trim().slice(0, 80) || 'LensSwap Member';
-    const handle = normalizeHandle(preferredHandle || baseName);
-    await setDoc(ref, {
-      uid: user.uid,
-      displayName: baseName,
-      handle,
-      createdAt: now,
-      updatedAt: now,
-    });
-    return handle;
+    return await reserveHandle(preferredHandle || baseName);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -587,6 +629,7 @@ export async function createDealCloud(deal: ExchangeDeal): Promise<void> {
       matchTier: 'Frame Reuse',
       status: 'requested',
       checklist: deal.checklist,
+      publicRxSummary: deal.publicRxSummary,
       createdAt: now,
       updatedAt: now,
     });
@@ -932,7 +975,63 @@ export async function deleteMyCloudData(uid: string): Promise<DeletionSummary> {
     }
   }
 
-  // 4. Delete wishlist & profile (idempotent no-op if already removed).
+  // 4. Delete deletable pending optometrist applications and open support tickets.
+  try {
+    const appSnap = await getDocs(query(collection(db, 'optometristApplications'), where('applicantId', '==', uid)));
+    for (const d of appSnap.docs) {
+      if (d.data().status === 'pending_review') {
+        try {
+          await deleteDoc(doc(db, 'optometristApplications', d.id));
+          summary.deletedCount += 1;
+        } catch (err) {
+          summary.errors.push(`optometristApplications/${d.id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      } else {
+        summary.retainedAuditRecords += 1;
+      }
+    }
+  } catch (err) {
+    summary.errors.push(`optometristApplications query: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  try {
+    const ticketSnap = await getDocs(query(collection(db, 'supportTickets'), where('userId', '==', uid)));
+    for (const d of ticketSnap.docs) {
+      if (d.data().status === 'open') {
+        try {
+          await deleteDoc(doc(db, 'supportTickets', d.id));
+          summary.deletedCount += 1;
+        } catch (err) {
+          summary.errors.push(`supportTickets/${d.id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      } else {
+        summary.retainedAuditRecords += 1;
+      }
+    }
+  } catch (err) {
+    summary.errors.push(`supportTickets query: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 5. Delete notification settings, wishlist, reserved handle & profile atomically.
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'settings', 'notifications'));
+    summary.deletedCount += 1;
+  } catch (err) {
+    summary.errors.push(`users/${uid}/settings/notifications: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  let reservedHandle: string | null = null;
+  let profileReadFailed = false;
+  try {
+    const profileSnap = await getDoc(doc(db, 'users', uid));
+    if (profileSnap.exists() && typeof profileSnap.data().handle === 'string') {
+      reservedHandle = normalizeHandle(profileSnap.data().handle);
+    }
+  } catch (err) {
+    profileReadFailed = true;
+    summary.errors.push(`users/${uid} read: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
   try {
     await deleteDoc(doc(db, 'wishlists', uid));
     summary.deletedWishlist = true;
@@ -941,13 +1040,363 @@ export async function deleteMyCloudData(uid: string): Promise<DeletionSummary> {
     summary.errors.push(`wishlists/${uid}: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  try {
-    await deleteDoc(doc(db, 'users', uid));
-    summary.deletedProfile = true;
-    summary.deletedCount += 1;
-  } catch (err) {
-    summary.errors.push(`users/${uid}: ${err instanceof Error ? err.message : String(err)}`);
+  if (!profileReadFailed) {
+    try {
+      const profileBatch = writeBatch(db);
+      if (reservedHandle) {
+        profileBatch.delete(doc(db, 'handles', reservedHandle));
+      }
+      profileBatch.delete(doc(db, 'users', uid));
+      await profileBatch.commit();
+      if (reservedHandle) summary.deletedCount += 1;
+      summary.deletedProfile = true;
+      summary.deletedCount += 1;
+    } catch (err) {
+      summary.errors.push(`users/${uid}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   return summary;
 }
+
+export interface NotificationPrefs {
+  matchAlerts: boolean;
+  dealRequests: boolean;
+  dealStatusUpdates: boolean;
+  paymentUpdates: boolean;
+  shippingUpdates: boolean;
+  emailOptIn: boolean;
+  smsOptIn: boolean;
+}
+
+export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
+  matchAlerts: true,
+  dealRequests: true,
+  dealStatusUpdates: true,
+  paymentUpdates: false,
+  shippingUpdates: false,
+  emailOptIn: false,
+  smsOptIn: false,
+};
+
+export function subscribeNotificationPrefs(
+  uid: string,
+  onData: (prefs: NotificationPrefs) => void,
+  onError: (msg: string) => void,
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'users', uid, 'settings', 'notifications'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData({ ...DEFAULT_NOTIFICATION_PREFS });
+        return;
+      }
+      const x = snap.data();
+      onData({
+        matchAlerts: Boolean(x.matchAlerts),
+        dealRequests: Boolean(x.dealRequests),
+        dealStatusUpdates: Boolean(x.dealStatusUpdates),
+        paymentUpdates: Boolean(x.paymentUpdates),
+        shippingUpdates: Boolean(x.shippingUpdates),
+        emailOptIn: Boolean(x.emailOptIn),
+        smsOptIn: Boolean(x.smsOptIn),
+      });
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.GET, `users/${uid}/settings/notifications`);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    },
+  );
+}
+
+export async function saveNotificationPrefsCloud(uid: string, prefs: NotificationPrefs): Promise<void> {
+  const path = `users/${uid}/settings/notifications`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'settings', 'notifications'), {
+      uid,
+      ...prefs,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export interface OptometristApplicationRecord {
+  id: string;
+  applicantId: string;
+  clinicName: string;
+  city: string;
+  address: string;
+  hours: string;
+  lensometerFeeInr: number;
+  contactPhone: string;
+  registrationNo: string;
+  status: 'pending_review' | 'approved' | 'rejected';
+  createdAt: string;
+}
+
+export async function submitOptometristApplicationCloud(
+  input: Omit<OptometristApplicationRecord, 'id' | 'applicantId' | 'status' | 'createdAt'>,
+): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sign in required to submit clinic onboarding.');
+  const id = makeDocId('OPT');
+  const path = `optometristApplications/${id}`;
+  const now = serverTimestamp();
+  try {
+    await setDoc(doc(db, 'optometristApplications', id), {
+      id,
+      applicantId: user.uid,
+      clinicName: input.clinicName.trim().slice(0, 100),
+      city: input.city.trim().slice(0, 50),
+      address: input.address.trim().slice(0, 200),
+      hours: input.hours.trim().slice(0, 80),
+      lensometerFeeInr: Math.max(0, Math.min(5000, Math.round(input.lensometerFeeInr))),
+      contactPhone: input.contactPhone.trim().slice(0, 20),
+      registrationNo: input.registrationNo.trim().slice(0, 60),
+      status: 'pending_review',
+      createdAt: now,
+      updatedAt: now,
+    });
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export function subscribeOptometristApps(
+  uid: string,
+  isAdminUser: boolean,
+  onData: (apps: OptometristApplicationRecord[]) => void,
+  onError: (msg: string) => void,
+): Unsubscribe {
+  const q = isAdminUser
+    ? collection(db, 'optometristApplications')
+    : query(collection(db, 'optometristApplications'), where('applicantId', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items: OptometristApplicationRecord[] = snap.docs.map((d) => {
+        const x = d.data();
+        return {
+          id: String(x.id ?? d.id),
+          applicantId: String(x.applicantId ?? ''),
+          clinicName: String(x.clinicName ?? ''),
+          city: String(x.city ?? ''),
+          address: String(x.address ?? ''),
+          hours: String(x.hours ?? ''),
+          lensometerFeeInr: Number(x.lensometerFeeInr ?? 0),
+          contactPhone: String(x.contactPhone ?? ''),
+          registrationNo: String(x.registrationNo ?? ''),
+          status: (x.status as OptometristApplicationRecord['status']) || 'pending_review',
+          createdAt: toIso(x.createdAt),
+        };
+      });
+      items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onData(items);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'optometristApplications');
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    },
+  );
+}
+
+export interface SupportTicketRecord {
+  id: string;
+  userId: string;
+  category: 'general' | 'deal_dispute' | 'privacy_dpdp' | 'optometrist_partner' | 'bug';
+  subject: string;
+  message: string;
+  status: 'open' | 'in_review' | 'resolved';
+  createdAt: string;
+}
+
+export async function submitSupportTicketCloud(
+  input: Omit<SupportTicketRecord, 'id' | 'userId' | 'status' | 'createdAt'>,
+): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sign in required to submit a support ticket.');
+  const id = makeDocId('SUP');
+  const path = `supportTickets/${id}`;
+  const now = serverTimestamp();
+  try {
+    await setDoc(doc(db, 'supportTickets', id), {
+      id,
+      userId: user.uid,
+      category: input.category,
+      subject: input.subject.trim().slice(0, 100),
+      message: input.message.trim().slice(0, 1000),
+      status: 'open',
+      createdAt: now,
+      updatedAt: now,
+    });
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export function subscribeSupportTickets(
+  uid: string,
+  isAdminUser: boolean,
+  onData: (tickets: SupportTicketRecord[]) => void,
+  onError: (msg: string) => void,
+): Unsubscribe {
+  const q = isAdminUser
+    ? collection(db, 'supportTickets')
+    : query(collection(db, 'supportTickets'), where('userId', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items: SupportTicketRecord[] = snap.docs.map((d) => {
+        const x = d.data();
+        return {
+          id: String(x.id ?? d.id),
+          userId: String(x.userId ?? ''),
+          category: (x.category as SupportTicketRecord['category']) || 'general',
+          subject: String(x.subject ?? ''),
+          message: String(x.message ?? ''),
+          status: (x.status as SupportTicketRecord['status']) || 'open',
+          createdAt: toIso(x.createdAt),
+        };
+      });
+      items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onData(items);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'supportTickets');
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    },
+  );
+}
+
+export interface AdminAuditLogRecord {
+  id: string;
+  adminId: string;
+  action: string;
+  targetPath: string;
+  note: string;
+  createdAt: string;
+}
+
+export async function writeAdminAuditLogCloud(
+  action: string,
+  targetPath: string,
+  note: string,
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Admin sign in required.');
+  const id = makeDocId('AUD');
+  const path = `adminAuditLogs/${id}`;
+  try {
+    await setDoc(doc(db, 'adminAuditLogs', id), {
+      id,
+      adminId: user.uid,
+      action: action.trim().slice(0, 60),
+      targetPath: targetPath.trim().slice(0, 200),
+      note: note.trim().slice(0, 300),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function reviewOptometristApplicationAdmin(
+  app: OptometristApplicationRecord,
+  status: 'approved' | 'rejected',
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Admin sign in required.');
+  const auditId = makeDocId('AUD');
+  const now = serverTimestamp();
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'optometristApplications', app.id), {
+      status,
+      updatedAt: now,
+    });
+    batch.set(doc(db, 'adminAuditLogs', auditId), {
+      id: auditId,
+      adminId: user.uid,
+      action: `optometrist_${status}`,
+      targetPath: `optometristApplications/${app.id}`,
+      note: `${status} ${app.clinicName} (${app.city})`.slice(0, 300),
+      createdAt: now,
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `optometristApplications/${app.id}`);
+  }
+}
+
+export async function updateSupportTicketStatusAdmin(
+  ticket: SupportTicketRecord,
+  status: SupportTicketRecord['status'],
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Admin sign in required.');
+  const auditId = makeDocId('AUD');
+  const now = serverTimestamp();
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'supportTickets', ticket.id), {
+      status,
+      updatedAt: now,
+    });
+    batch.set(doc(db, 'adminAuditLogs', auditId), {
+      id: auditId,
+      adminId: user.uid,
+      action: `ticket_${status}`,
+      targetPath: `supportTickets/${ticket.id}`,
+      note: `Marked ${ticket.subject} as ${status}`.slice(0, 300),
+      createdAt: now,
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `supportTickets/${ticket.id}`);
+  }
+}
+
+export function subscribeAdminAuditLogs(
+  onData: (logs: AdminAuditLogRecord[]) => void,
+  onError: (msg: string) => void,
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'adminAuditLogs'),
+    (snap) => {
+      const items: AdminAuditLogRecord[] = snap.docs.map((d) => {
+        const x = d.data();
+        return {
+          id: String(x.id ?? d.id),
+          adminId: String(x.adminId ?? ''),
+          action: String(x.action ?? ''),
+          targetPath: String(x.targetPath ?? ''),
+          note: String(x.note ?? ''),
+          createdAt: toIso(x.createdAt),
+        };
+      });
+      items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onData(items);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, 'adminAuditLogs');
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped.message : String(wrapped));
+      }
+    },
+  );
+}
+

@@ -144,10 +144,90 @@
         "capturedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["dealId", "listingId", "sellerId", "rightEye", "leftEye", "pdMm", "addPower", "capturedAt"]
+    },
+    "HandleReservation": {
+      "title": "HandleReservation",
+      "description": "Unique lowercase handle reservation atomically coupled to /users/{userId}.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "handle": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "handle", "createdAt"]
+    },
+    "NotificationSettings": {
+      "title": "NotificationSettings",
+      "description": "Owner-private notification preferences (payment/shipping/email/SMS flags locked false until providers launch).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "matchAlerts": { "type": "boolean" },
+        "dealRequests": { "type": "boolean" },
+        "listingUpdates": { "type": "boolean" },
+        "paymentUpdates": { "type": "boolean" },
+        "shippingUpdates": { "type": "boolean" },
+        "emailOptIn": { "type": "boolean" },
+        "smsOptIn": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "matchAlerts", "dealRequests", "listingUpdates", "paymentUpdates", "shippingUpdates", "emailOptIn", "smsOptIn", "updatedAt"]
+    },
+    "OptometristApplication": {
+      "title": "OptometristApplication",
+      "description": "Real optometrist clinic onboarding request reviewed by verified admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "applicantId": { "type": "string" },
+        "clinicName": { "type": "string" },
+        "city": { "type": "string" },
+        "address": { "type": "string" },
+        "hours": { "type": "string" },
+        "lensometerFeeInr": { "type": "integer" },
+        "contactPhone": { "type": "string" },
+        "registrationNo": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "applicantId", "clinicName", "city", "address", "hours", "lensometerFeeInr", "contactPhone", "registrationNo", "status", "createdAt", "updatedAt"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Authenticated user support, dispute, or DPDP grievance ticket.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "category": { "type": "string", "enum": ["general", "deal_dispute", "privacy_dpdp", "optometrist_partner", "bug"] },
+        "subject": { "type": "string" },
+        "message": { "type": "string" },
+        "status": { "type": "string", "enum": ["open", "in_review", "resolved"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "category", "subject", "message", "status", "createdAt", "updatedAt"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable admin-only moderation and review audit log.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "adminId": { "type": "string" },
+        "action": { "type": "string" },
+        "targetPath": { "type": "string" },
+        "note": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "adminId", "action", "targetPath", "note", "createdAt"]
     }
   },
   "firestore": {
     "/users/{userId}": { "schema": "UserProfile", "description": "Owner-private PII-free profile." },
+    "/users/{userId}/settings/{settingId}": { "schema": "NotificationSettings", "description": "Owner-private notification preferences (settingId == 'notifications')." },
+    "/handles/{handleId}": { "schema": "HandleReservation", "description": "Unique lowercase handle reservation atomically coupled to /users/{userId}." },
     "/listings/{listingId}": { "schema": "PublicGlassesListing", "description": "Public frame catalog with coarse Rx summary only." },
     "/listings/{listingId}/private/rx": { "schema": "PrivateListingRx", "description": "Exact Rx; strictly owner-only (buyers read /deals/{dealId}/private/rxSnapshot)." },
     "/alerts/{alertId}": { "schema": "BuyerAlert", "description": "Owner-private match watch alerts." },
@@ -155,6 +235,13 @@
     "/deals/{dealId}/private/rxSnapshot": { "schema": "DealRxSnapshot", "description": "Immutable Rx snapshot agreed at seller acceptance; readable by deal participants only." },
     "/deals/{dealId}/events/{eventId}": { "schema": "DealEvent", "description": "Append-only atomic transaction history events." },
     "/deals/{dealId}/messages/{messageId}": { "schema": "DealMessage", "description": "Immutable open-deal coordination messages." },
-    "/wishlists/{userId}": { "schema": "Wishlist", "description": "Owner-private saved listing IDs." }
+    "/wishlists/{userId}": { "schema": "Wishlist", "description": "Owner-private saved listing IDs." },
+    "/optometristApplications/{appId}": { "schema": "OptometristApplication", "description": "Clinic onboarding submissions (applicant + verified admin access)." },
+    "/supportTickets/{ticketId}": { "schema": "SupportTicket", "description": "User support / DPDP / dispute tickets (owner + verified admin access)." },
+    "/adminAuditLogs/{logId}": { "schema": "AdminAuditLog", "description": "Immutable verified-admin moderation audit logs." }
+  },
+  "pendingInfrastructure": {
+    "cloudStorageRules": "storage.rules (pending Blaze upgrade + named-DB compatibility verification)",
+    "cloudFunctionsV2": "functions/src/{index,matching,payments,courier}.ts (unit-tested, pending Blaze upgrade + secrets/approval)"
   }
 }
